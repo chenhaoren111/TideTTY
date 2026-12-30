@@ -22,10 +22,20 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[path = "file_actions.rs"]
 mod file_actions;
+#[path = "forward_actions.rs"]
+mod forward_actions;
+#[path = "selection.rs"]
+mod selection;
 use crate::files::{Browser, FileAction, Operation};
 #[path = "preferences.rs"]
 mod preferences;
 use preferences::{Fonts, Preferences};
+#[path = "tab_glow.rs"]
+mod tab_glow;
+#[path = "title_bar.rs"]
+mod title_bar;
+#[path = "viewer.rs"]
+mod viewer;
 #[path = "workspace.rs"]
 mod workspace;
 use workspace::Command;
@@ -57,9 +67,16 @@ pub struct Tide {
     id: u64,
     front: bool,
     header: Vec<TabInfo>,
+    title_bar: std::rc::Rc<title_bar::TitleBar>,
     picking_host: bool,
     session_name: String,
     files: Browser,
+    media: viewer::Media,
+    forwards: ForwardList,
+    forward_seq: u64,
+    forward_after_login: bool,
+    busy: bool,
+    glow: tab_glow::TabLights,
     remember: bool,
     can_remember: bool,
     forgetting: Option<(Profile, String)>,
@@ -91,6 +108,9 @@ pub struct Tide {
     demo: Demo,
     grid: (u16, u16),
     scroll_px: f32,
+    selecting: Option<selection::CellHit>,
+    path_link: selection::PathLink,
+    demo_selection: DemoSelection,
     store: Option<std::rc::Rc<Store>>,
     recent: Vec<Recent>,
     selected: Option<Profile>,
@@ -138,9 +158,16 @@ impl Tide {
             id,
             front: false,
             header: vec![],
+            title_bar: Default::default(),
             picking_host: false,
             session_name: String::new(),
             files: Browser::default(),
+            media: viewer::Media::default(),
+            forwards: ForwardList::default(),
+            forward_seq: 0,
+            forward_after_login: false,
+            busy: false,
+            glow: Default::default(),
             remember: false,
             can_remember: false,
             forgetting: None,
@@ -172,6 +199,9 @@ impl Tide {
             demo: Demo::new(),
             grid: (94, 24),
             scroll_px: 0.,
+            selecting: None,
+            path_link: selection::PathLink::default(),
+            demo_selection: DemoSelection::default(),
             store,
             recent,
             selected: None,
@@ -182,6 +212,7 @@ impl Tide {
             live: false,
             after: AfterClose::Demo,
         };
+        cx.on_release(|t, cx| t.media.clear(cx)).detach();
         this.apply_colors(cx);
         this.begin(start, cx);
         this
@@ -216,9 +247,11 @@ impl Tide {
         } else if self.picking_host {
             ("选择主机".into(), TabState::Draft)
         } else {
-            ("体验终端".into(), TabState::Demo)
+            ("主页".into(), TabState::Demo)
         };
-        TabInfo::new(self.id, title, state)
+        let mut info = TabInfo::new(self.id, title, state);
+        info.busy = self.live && self.busy;
+        info
     }
     fn refresh_local(&mut self) {
         if let Some(db) = &self.store
@@ -240,9 +273,22 @@ impl Tide {
         self.born.elapsed().as_secs_f64()
     }
     fn show(&mut self, p: Option<Panel>, cx: &mut Context<Self>) {
+        if self.media.viewing()
+            && !matches!(p, Some(Panel::Preview | Panel::Quit | Panel::CloseWindow))
+        {
+            if self.files.previewing {
+                self.files.cancel();
+            }
+            self.media.close(cx);
+        }
+        self.title_bar.cancel();
+        self.selecting = None;
+        self.path_link.reset();
         let t = self.now();
         if p.is_none() {
-            self.fading = self.panel.filter(|_| self.prefs.settings.motion)
+            self.fading = self
+                .panel
+                .filter(|panel| self.prefs.settings.motion && *panel != Panel::Preview)
         } else {
             self.fading = None
         }
@@ -254,7 +300,7 @@ impl Tide {
         self.sheet.go(
             if p.is_some() { 1. } else { 0. },
             t,
-            !self.prefs.settings.motion,
+            !self.prefs.settings.motion || p == Some(Panel::Preview),
         );
         self.ime.update(cx, |ime, cx| ime.clear(cx));
         self.fields[4].update(cx, |field, cx| field.set(String::new(), cx));
@@ -564,6 +610,7 @@ impl Tide {
                 }
             }
         });
+        self.clear_selection();
         let mut terminal = Terminal::new(self.grid.0, self.grid.1);
         terminal.set_theme(self.prefs.settings.theme);
         self.pipe = Some(Pipe {
@@ -575,8 +622,12 @@ impl Tide {
         });
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
+        self.clear_selection();
         self.files.cancel();
+        self.media.clear(cx);
         self.files = Browser::default();
+        self.forwards = ForwardList::default();
+        self.busy = false;
         if let Some(pipe) = self.pipe.take() {
             if self.panel == Some(Panel::Verify) {
                 let _ = pipe.tx.try_send(Input::Trust(Trust::Reject));
@@ -627,7 +678,9 @@ impl Tide {
             };
             changed = true;
             match event {
-                Event::Files(result) => self.file_event(result),
+                Event::Files(result) => self.file_event(result, cx),
+                Event::Forwarded(attempt) => self.forward_started(attempt),
+                Event::ForwardStopped(attempt, error) => self.forward_stopped(attempt, error),
                 Event::Status(s) => self.message = s,
                 Event::HostKey {
                     algorithm,
@@ -668,7 +721,11 @@ impl Tide {
                             self.recent = profiles
                         }
                     }
-                    self.show(None, cx);
+                    if self.forward_after_login {
+                        self.open_forwards(cx);
+                    } else {
+                        self.show(None, cx);
+                    }
                 }
                 Event::Data(bytes) => {
                     received += bytes.len();
@@ -694,12 +751,30 @@ impl Tide {
                 }
             }
         }
+        if changed && self.live {
+            self.collect_inline(cx);
+        }
+        if changed
+            && self.live
+            && let Some(pipe) = &self.pipe
+        {
+            let busy = pipe.terminal.codex_busy();
+            if busy != self.busy {
+                self.busy = busy;
+                cx.emit(Command::Changed);
+            }
+        }
         if changed && self.front {
+            self.path_link.invalidate();
             cx.notify()
         }
     }
     fn submit(&mut self, cx: &mut Context<Self>) {
         match self.panel {
+            Some(Panel::Forwards) if self.live => {
+                self.forward_action(ForwardAction::Save(false), cx)
+            }
+            Some(Panel::Forwards) => self.forward_action(ForwardAction::PickHost, cx),
             Some(Panel::FilePath) => self.go_to_directory(cx),
             Some(Panel::New) if self.kind.save_only() => self.save_host(cx),
             Some(Panel::New) => self.dial(cx),
@@ -722,7 +797,7 @@ impl Tide {
     fn act(&mut self, a: Act, w: &mut Window, cx: &mut Context<Self>) {
         match a {
             Act::Files(action) => self.file_action(action, w, cx),
-            Act::Drag => w.start_window_move(),
+            Act::Forward(action) => self.forward_action(action, cx),
             Act::Focus => w.focus(&self.ime.focus_handle(cx), cx),
             Act::Settings if matches!(self.panel, None | Some(Panel::Hosts)) => {
                 self.open_settings(cx)
@@ -735,10 +810,7 @@ impl Tide {
                 Fonts::load(cx);
                 self.font_menu = !self.font_menu;
             }
-            Act::Change(setting)
-                if self.panel == Some(Panel::Settings)
-                    || (self.panel.is_none() && setting == Setting::Motion) =>
-            {
+            Act::Change(setting) if self.panel == Some(Panel::Settings) => {
                 self.change_setting(setting, cx)
             }
             Act::Drawer => {
@@ -883,6 +955,10 @@ impl Tide {
                     self.show(old, cx);
                 }
                 Some(Panel::Remove(_)) => self.host_list("", cx),
+                Some(Panel::Hosts) if self.forward_after_login => {
+                    self.picking_host = false;
+                    self.open_forwards(cx);
+                }
                 Some(Panel::Hosts) if self.picking_host && self.header.len() > 1 => {
                     cx.emit(Command::Remove)
                 }
@@ -952,6 +1028,7 @@ impl Tide {
         if s.is_empty() || s.chars().any(char::is_control) {
             return;
         }
+        self.clear_selection();
         self.notice.clear();
         if let Some(pipe) = self.pipe.as_mut().filter(|_| self.live) {
             pipe.terminal.bottom();
@@ -961,8 +1038,23 @@ impl Tide {
         }
         cx.notify();
     }
-    fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(mut text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+    fn paste(&mut self, allow_image: bool, cx: &mut Context<Self>) {
+        let Some(mut item) = cx.read_from_clipboard() else {
+            return;
+        };
+        // Only an explicit paste of raw image data in a terminal is an
+        // upload. Never follow clipboard file URLs or upload in form fields.
+        if matches!(item.entries.as_slice(), [gpui::ClipboardEntry::Image(_)]) {
+            if !allow_image {
+                self.notice = "粘贴截图请按 ⌘V".into();
+            } else if let Some(gpui::ClipboardEntry::Image(image)) = item.entries.pop() {
+                self.clear_selection();
+                self.paste_image(image.bytes);
+            }
+            cx.notify();
+            return;
+        }
+        let Some(mut text) = item.text() else {
             return;
         };
         if text.contains(['\n', '\r']) {
@@ -976,12 +1068,18 @@ impl Tide {
             ) {
                 Err(msg) => self.notice = msg.into(),
                 Ok(bytes) if self.live => {
+                    self.notice.clear();
+                    self.clear_selection();
                     if let Some(pipe) = &mut self.pipe {
                         pipe.terminal.bottom();
                     }
                     self.send(Input::Data(bytes), cx);
                 }
-                Ok(_) => self.demo.write(&text),
+                Ok(_) => {
+                    self.notice.clear();
+                    self.clear_selection();
+                    self.demo.write(&text);
+                }
             }
         }
         text.zeroize();
@@ -1053,6 +1151,8 @@ impl Tide {
                     cx.emit(Command::Close(self.id));
                 }
             }
+        } else if self.panel == Some(Panel::Preview) {
+            self.viewer_key(k, m.platform, cx);
         } else if !modal_lock && m.platform && k == "w" {
             cx.emit(Command::Close(self.id));
         } else if let Some(panel) = self.panel {
@@ -1078,6 +1178,20 @@ impl Tide {
                     self.act(Act::FontMenu, w, cx)
                 }
                 "enter" | "return" => self.submit(cx),
+                "tab" if panel == Panel::Forwards && self.live => {
+                    let order = if self.forwards.proxy() {
+                        &[7usize][..]
+                    } else {
+                        &[7, 8, 9][..]
+                    };
+                    let index = order
+                        .iter()
+                        .position(|&n| self.fields[n].focus_handle(cx).is_focused(w))
+                        .unwrap_or(0);
+                    self.next_focus =
+                        order[(index + if m.shift { order.len() - 1 } else { 1 }) % order.len()];
+                    w.focus(&self.fields[self.next_focus].focus_handle(cx), cx);
+                }
                 "tab" if panel == Panel::New => {
                     let order = self.kind.inputs(self.auth);
                     let i = order
@@ -1093,15 +1207,26 @@ impl Tide {
                 "right" if panel == Panel::Hosts => self.act(Act::Page(self.page + 1), w, cx),
                 _ => return,
             }
+        } else if self.files.pasting && !m.platform && matches!(k, "enter" | "return" | "escape") {
+            if k == "escape" {
+                self.files.cancel();
+                self.notice = "正在取消图片上传…".into();
+            } else {
+                self.notice = "请等图片粘贴完成后再发送".into();
+            }
+            cx.notify();
         } else if m.platform {
             match (k, m.shift) {
+                ("o", false) => self.open_preview_path(cx),
                 ("n", _) => self.act(Act::New, w, cx),
                 ("k", _) => self.act(Act::Hosts, w, cx),
+                ("p", true) => self.act(Act::Forward(ForwardAction::Open), w, cx),
                 ("b", _) => self.act(Act::Drawer, w, cx),
                 ("f", true) => self.act(Act::Files(FileAction::Toggle), w, cx),
                 ("/", _) => self.act(Act::Help, w, cx),
                 ("c", true) => self.act(Act::Copy, w, cx),
-                ("v", _) => self.paste(cx),
+                ("c", false) => self.copy_selection(cx),
+                ("v", _) => self.paste(true, cx),
                 _ => return,
             }
         } else if let Some(bytes) = protocol::special_key(
@@ -1110,6 +1235,7 @@ impl Tide {
             m.alt,
             self.pipe.as_ref().is_some_and(|p| p.terminal.app_cursor()),
         ) {
+            self.clear_selection();
             self.notice.clear();
             if let Some(pipe) = self.pipe.as_mut().filter(|_| self.live) {
                 pipe.terminal.bottom();
@@ -1152,9 +1278,14 @@ impl Tide {
         self.scroll_px -= count as f32 * lh;
         if let Some(pipe) = self.pipe.as_mut().filter(|_| self.live) {
             if !pipe.terminal.alternate() {
-                pipe.terminal.scroll(count)
+                pipe.terminal.scroll(count);
+                self.path_link.invalidate();
+                if let Some(hit) = self.selecting {
+                    pipe.terminal.extend_selection(hit.col, hit.row, hit.right);
+                }
             }
         } else {
+            self.clear_selection();
             self.demo.offset = (self.demo.offset as i32 + count)
                 .clamp(0, self.demo.buffer.len() as i32 + 9) as usize
         }
@@ -1162,7 +1293,7 @@ impl Tide {
     }
     fn content(&self, s: &mut Scene, l: Layout) {
         let Some(pipe) = self.pipe.as_ref().filter(|_| self.live) else {
-            design::welcome(s, l, &self.demo);
+            design::welcome_selected(s, l, &self.demo, &self.demo_selection);
             return;
         };
         let screen = pipe.terminal.screen();
@@ -1182,6 +1313,7 @@ impl Tide {
                 s.terminal_text(r, run.text, f32::from(l.settings.size), run.fg, run.bold)
             }
         }
+        self.path_link.paint(s, l);
         if let Some((col, row)) = screen.cursor {
             let r = rect(
                 l.ox + col as f32 * l.cw,
@@ -1286,6 +1418,9 @@ impl Render for Tide {
         let l = self.layout(w, time);
         // Reflow a remote TUI only at the settled width of a sidebar animation.
         if !self.drawer.running(time) && self.grid != (l.cols, l.rows) {
+            self.selecting = None;
+            self.path_link.reset();
+            self.demo_selection.clear();
             self.grid = (l.cols, l.rows);
             if let Some(pipe) = &mut self.pipe {
                 pipe.terminal.resize(l.cols, l.rows);
@@ -1298,11 +1433,13 @@ impl Render for Tide {
                 self.hosts = Vec::new();
             }
         }
+        self.refresh_path_hover(l, w, cx);
         let modal = self.panel.or(self.fading);
         let ime_handle = self.ime.focus_handle(cx);
         if self.focus_pending {
             let target = match self.panel {
                 Some(Panel::FilePath) => self.fields[6].focus_handle(cx),
+                Some(Panel::Forwards) if self.live => self.fields[self.next_focus].focus_handle(cx),
                 Some(Panel::New) => self.fields[self.next_focus].focus_handle(cx),
                 Some(Panel::Password | Panel::Passphrase) => self.fields[4].focus_handle(cx),
                 Some(_) => self.root.clone(),
@@ -1314,11 +1451,12 @@ impl Render for Tide {
         let mut scene = design::frame(
             l,
             Chrome {
+                preview_phase: None,
+                forwards: self.forwards.count(),
                 tabs: &self.header,
                 active_tab: self.id,
                 recent: &self.recent,
                 remote: self.selected.as_ref().filter(|_| self.live),
-                motion: self.prefs.settings.motion,
                 notice: &self.notice,
             },
         );
@@ -1326,14 +1464,28 @@ impl Render for Tide {
             design::file_panel(&mut scene, l, &self.files);
         }
         let frame_len = scene.nodes.len();
-        self.content(&mut scene, l);
+        if self.panel != Some(Panel::Preview) {
+            self.content(&mut scene, l);
+        }
         let content_len = scene.nodes.len() - frame_len;
-        if let Some(panel) = modal {
+        if modal == Some(Panel::Preview) {
+            scene.hits.retain(|(_, action)| {
+                matches!(
+                    action,
+                    Act::TitleBar
+                        | Act::SelectTab(_)
+                        | Act::CloseTab(_)
+                        | Act::NewTab
+                        | Act::Drawer
+                )
+            });
+        } else if let Some(panel) = modal {
             design::overlay(
                 &mut scene,
                 l,
                 Dialog {
                     detail: Detail {
+                        forwards: self.live.then_some(&self.forwards),
                         form: self.kind,
                         auth: self.auth,
                         hosts: &self.hosts,
@@ -1371,6 +1523,12 @@ impl Render for Tide {
                 })
             }
         }
+        // A window-wide confirmation temporarily covers even the tab strip.
+        // Use the final hit list, so overflow arrows never get an animation.
+        scene
+            .glows
+            .retain(|g| self.front && scene.hits.iter().any(|(_, a)| *a == Act::CloseTab(g.id)));
+        self.glow.sync(&scene.glows, w);
         let mut root = div()
             .relative()
             .size_full()
@@ -1436,44 +1594,41 @@ impl Render for Tide {
                 .top(px(r.y))
                 .w(px(r.w))
                 .h(px(r.h));
-            if action == Act::Drag {
-                root = root
-                    .child(hit.on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move()));
+            if action == Act::TitleBar {
+                root = root.child(hit.child(self.title_bar.element(l.strip())));
             } else {
                 // Keep the gesture bound to the same entry when the list
                 // scrolls between the initial press and the drag threshold.
                 let id = match action {
                     Act::Files(FileAction::Enter(index)) => ("sftp-row", index),
+                    Act::Files(FileAction::SaveAs(index)) => ("sftp-save", index),
                     _ => ("hit", i),
                 };
                 let mut button = hit.id(id).occlude();
-                if let Act::Files(FileAction::Enter(index)) = action {
+                if let Act::Files(FileAction::Enter(index) | FileAction::SaveAs(index)) = action {
                     button = button.on_scroll(cx.listener(Self::file_scroll));
-                    if self
-                        .files
-                        .visible()
-                        .get(index)
-                        .is_some_and(|e| e.kind == crate::files::Kind::File)
-                    {
-                        let tab = cx.weak_entity();
-                        button = button.on_drag(index, move |index, _, w, cx| {
-                            // GPUI distinguishes a drag from a click and suppresses
-                            // the save dialog. AppKit owns the gesture from here.
-                            let _ = tab.update(cx, |t, cx| t.drag_download(*index, w, cx));
-                            w.defer(cx, |w, cx| {
-                                cx.stop_active_drag(w);
-                            });
-                            cx.new(|_| gpui::Empty)
-                        });
-                    }
+                    button = self.download_row(button, index, l.files_bounds(), cx);
                 }
                 if action == Act::FontMenu && self.font_menu {
                     button = button.cursor(CursorStyle::Arrow)
                 } else if action == Act::Focus {
                     // The focus hitbox occludes its parent, including wheel events.
                     button = button
-                        .cursor(CursorStyle::IBeam)
-                        .on_scroll(cx.listener(Self::scroll))
+                        .cursor(if self.path_link.hovered.is_some() {
+                            CursorStyle::PointingHand
+                        } else {
+                            CursorStyle::IBeam
+                        })
+                        .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
+                        .on_hover(cx.listener(Self::terminal_hover))
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::selection_start))
+                        .on_mouse_move(cx.listener(Self::selection_drag))
+                        .on_mouse_up(MouseButton::Left, cx.listener(Self::selection_end))
+                        .on_mouse_up_out(MouseButton::Left, cx.listener(Self::selection_end))
+                        .on_mouse_down(MouseButton::Right, cx.listener(Self::right_click))
+                        .on_scroll(cx.listener(Self::scroll));
+                    root = root.child(button);
+                    continue;
                 } else {
                     button = button
                         .rounded_md()
@@ -1485,10 +1640,17 @@ impl Render for Tide {
                 );
             }
         }
+        if modal == Some(Panel::Preview) {
+            root = root.child(self.viewer_element(l, cx));
+        } else if modal.is_none() {
+            root = self.paint_inline(root, l, cx);
+        }
         // This non-occluding hitbox gets first refusal on a Finder drop,
         // while normal clicks, scrolling and outbound drags reach the rows.
         if self.file_drag_ready() {
-            root = root.child(self.upload_target(l, cx));
+            root = root
+                .child(self.upload_target(l, cx))
+                .child(self.download_target(l, cx));
         }
         root
     }

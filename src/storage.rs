@@ -11,6 +11,8 @@ use std::{
 };
 
 pub struct Store(Connection);
+#[path = "forward_store.rs"]
+mod forward_store;
 impl Store {
     #[cfg(all(test, feature = "ui-tests"))]
     pub fn open() -> std::result::Result<Self, String> {
@@ -42,9 +44,11 @@ impl Store {
             .and_then(Self::init)
             .map_err(|_| "无法读取主机数据库".into())
     }
-    fn init(db: Connection) -> Result<Self> {
+    fn init(mut db: Connection) -> Result<Self> {
         db.busy_timeout(std::time::Duration::from_millis(40))?;
-        db.execute_batch("BEGIN;
+        // Serialize schema inspection and migration across newly opened windows.
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch("
         CREATE TABLE IF NOT EXISTS trust(host TEXT,port INTEGER,fingerprint TEXT NOT NULL, PRIMARY KEY(host,port));
         CREATE TABLE IF NOT EXISTS recent(id INTEGER PRIMARY KEY AUTOINCREMENT,host TEXT,port INTEGER,user TEXT,keyfile TEXT, UNIQUE(host,port,user));
         CREATE TABLE IF NOT EXISTS saved_hosts(
@@ -55,6 +59,13 @@ impl Store {
             user TEXT NOT NULL,
             keyfile TEXT
         );
+        CREATE TABLE IF NOT EXISTS forward_rules(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            host TEXT NOT NULL, port INTEGER NOT NULL, user TEXT NOT NULL,
+            mode TEXT NOT NULL, listen INTEGER NOT NULL CHECK(listen BETWEEN 1 AND 65535),
+            target_host TEXT NOT NULL, target_port INTEGER NOT NULL CHECK(target_port BETWEEN 0 AND 65535),
+            UNIQUE(host,port,user,mode,listen,target_host,target_port)
+        );
         CREATE TABLE IF NOT EXISTS settings(
             id INTEGER PRIMARY KEY CHECK(id=1),
             motion INTEGER NOT NULL,
@@ -63,54 +74,80 @@ impl Store {
             sidebar INTEGER NOT NULL,
             theme INTEGER NOT NULL,
             font INTEGER NOT NULL,
-            size INTEGER NOT NULL
-        );
-        COMMIT;")?;
+            size INTEGER NOT NULL,
+            copy_on_select INTEGER NOT NULL DEFAULT 1,
+            right_click_paste INTEGER NOT NULL DEFAULT 1
+        );")?;
         // Pre-0.1.7 history has no bookmark link. Resolve it by account at read time.
-        if !db.column_exists(None, "recent", "saved_id")? {
-            db.execute("ALTER TABLE recent ADD COLUMN saved_id INTEGER", [])?;
+        if !tx.column_exists(None, "recent", "saved_id")? {
+            tx.execute("ALTER TABLE recent ADD COLUMN saved_id INTEGER", [])?;
         }
+        for column in ["copy_on_select", "right_click_paste"] {
+            if !tx.column_exists(None, "settings", column)? {
+                tx.execute(
+                    &format!("ALTER TABLE settings ADD COLUMN {column} INTEGER NOT NULL DEFAULT 1"),
+                    [],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(Self(db))
     }
     pub fn settings(&self) -> Result<Settings> {
         let defaults = Settings::default();
-        let saved = self.0.query_row(
-            "SELECT motion,start_hosts,show_recent,sidebar,theme,font,size FROM settings WHERE id=1",
-            [],
-            |row| {
-                // A malformed value or a newer version's option must not discard
-                // unrelated preferences that this build still understands.
-                let flag = |i: usize, default| match row.get::<_, u8>(i) {
-                    Ok(0) => false,
-                    Ok(1) => true,
-                    _ => default,
-                };
-                let theme = row.get::<_, u8>(4).ok();
-                let font = row.get::<_, u8>(5).ok();
-                Ok(Settings {
-                    motion: flag(0, defaults.motion),
-                    start_hosts: flag(1, defaults.start_hosts),
-                    show_recent: flag(2, defaults.show_recent),
-                    sidebar: flag(3, defaults.sidebar),
-                    theme: Theme::ALL.into_iter().find(|t| Some(*t as u8) == theme).unwrap_or(defaults.theme),
-                    font: FontChoice::ALL.into_iter().find(|f| Some(*f as u8) == font).unwrap_or(defaults.font),
-                    size: row.get::<_, u8>(6).ok()
-                        .filter(|size| (Settings::MIN_SIZE..=Settings::MAX_SIZE).contains(size))
-                        .unwrap_or(defaults.size),
-                })
-            },
-        ).optional()?;
+        let saved = self
+            .0
+            .query_row(
+                "SELECT motion,start_hosts,show_recent,sidebar,theme,font,size,
+                    copy_on_select,right_click_paste FROM settings WHERE id=1",
+                [],
+                |row| {
+                    // A malformed value or a newer version's option must not discard
+                    // unrelated preferences that this build still understands.
+                    let flag = |i: usize, default| match row.get::<_, u8>(i) {
+                        Ok(0) => false,
+                        Ok(1) => true,
+                        _ => default,
+                    };
+                    let theme = row.get::<_, u8>(4).ok();
+                    let font = row.get::<_, u8>(5).ok();
+                    Ok(Settings {
+                        motion: flag(0, defaults.motion),
+                        start_hosts: flag(1, defaults.start_hosts),
+                        show_recent: flag(2, defaults.show_recent),
+                        sidebar: flag(3, defaults.sidebar),
+                        copy_on_select: flag(7, defaults.copy_on_select),
+                        right_click_paste: flag(8, defaults.right_click_paste),
+                        theme: Theme::ALL
+                            .into_iter()
+                            .find(|t| Some(*t as u8) == theme)
+                            .unwrap_or(defaults.theme),
+                        font: FontChoice::ALL
+                            .into_iter()
+                            .find(|f| Some(*f as u8) == font)
+                            .unwrap_or(defaults.font),
+                        size: row
+                            .get::<_, u8>(6)
+                            .ok()
+                            .filter(|size| (Settings::MIN_SIZE..=Settings::MAX_SIZE).contains(size))
+                            .unwrap_or(defaults.size),
+                    })
+                },
+            )
+            .optional()?;
         Ok(saved.unwrap_or(defaults))
     }
 
     pub fn save_settings(&self, settings: Settings) -> Result<()> {
         // A single SQLite statement publishes the whole snapshot atomically.
         self.0.execute(
-            "INSERT INTO settings(id,motion,start_hosts,show_recent,sidebar,theme,font,size)
-             VALUES(1,?,?,?,?,?,?,?)
+            "INSERT INTO settings(id,motion,start_hosts,show_recent,sidebar,theme,font,size,
+                                  copy_on_select,right_click_paste)
+             VALUES(1,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(id) DO UPDATE SET motion=excluded.motion, start_hosts=excluded.start_hosts,
              show_recent=excluded.show_recent, sidebar=excluded.sidebar, theme=excluded.theme,
-             font=excluded.font, size=excluded.size",
+             font=excluded.font, size=excluded.size,
+             copy_on_select=excluded.copy_on_select, right_click_paste=excluded.right_click_paste",
             params![
                 settings.motion,
                 settings.start_hosts,
@@ -119,6 +156,8 @@ impl Store {
                 settings.theme as u8,
                 settings.font as u8,
                 settings.size.clamp(Settings::MIN_SIZE, Settings::MAX_SIZE),
+                settings.copy_on_select,
+                settings.right_click_paste,
             ],
         )?;
         Ok(())
@@ -273,6 +312,8 @@ mod tests {
             start_hosts: true,
             show_recent: false,
             sidebar: false,
+            copy_on_select: false,
+            right_click_paste: true,
             theme: Theme::Graphite,
             font: FontChoice::JetBrainsNerd,
             size: Settings::MIN_SIZE,
@@ -280,6 +321,8 @@ mod tests {
         one.save_settings(custom)?;
         assert_eq!(two.settings()?, custom);
         custom.theme = Theme::Daylight;
+        custom.copy_on_select = true;
+        custom.right_click_paste = false;
         custom.font = FontChoice::SFMono;
         custom.size = Settings::MAX_SIZE;
         two.save_settings(custom)?;
@@ -293,10 +336,40 @@ mod tests {
     }
 
     #[test]
+    fn old_settings_gain_mouse_preferences_without_losing_existing_choices() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE settings(id INTEGER PRIMARY KEY, motion INTEGER NOT NULL,
+                start_hosts INTEGER NOT NULL, show_recent INTEGER NOT NULL, sidebar INTEGER NOT NULL,
+                theme INTEGER NOT NULL, font INTEGER NOT NULL, size INTEGER NOT NULL);
+             INSERT INTO settings VALUES(1,0,1,0,1,2,1,19);",
+        )?;
+        let store = Store::init(db)?;
+        let mut expected = Settings {
+            motion: false,
+            start_hosts: true,
+            show_recent: false,
+            sidebar: true,
+            theme: Theme::Daylight,
+            font: FontChoice::Monaco,
+            size: 19,
+            copy_on_select: true,
+            right_click_paste: true,
+        };
+        assert_eq!(store.settings()?, expected);
+        expected.right_click_paste = false;
+        expected.copy_on_select = false;
+        store.save_settings(expected)?;
+        let reopened = Store::init(store.0)?;
+        assert_eq!(reopened.settings()?, expected);
+        Ok(())
+    }
+
+    #[test]
     fn invalid_settings_recover_individually() -> Result<()> {
         let db = Store::init(Connection::open_in_memory()?)?;
         db.0.execute(
-            "INSERT INTO settings VALUES(1,0,1,'broken',-1,99,512,25)",
+            "INSERT INTO settings VALUES(1,0,1,'broken',-1,99,512,25,-1,0)",
             [],
         )?;
         assert_eq!(
@@ -304,6 +377,7 @@ mod tests {
             Settings {
                 motion: false,
                 start_hosts: true,
+                right_click_paste: false,
                 ..Settings::default()
             }
         );

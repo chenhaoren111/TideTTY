@@ -14,6 +14,8 @@ pub enum Setting {
     StartHosts,
     Sidebar,
     Recent,
+    CopyOnSelect,
+    RightClickPaste,
     Theme(Theme),
     Font(FontChoice),
     Size(i8),
@@ -28,6 +30,8 @@ impl Setting {
             Self::StartHosts => value.start_hosts = !value.start_hosts,
             Self::Sidebar => value.sidebar = !value.sidebar,
             Self::Recent => value.show_recent = !value.show_recent,
+            Self::CopyOnSelect => value.copy_on_select = !value.copy_on_select,
+            Self::RightClickPaste => value.right_click_paste = !value.right_click_paste,
             Self::Theme(theme) => value.theme = theme,
             Self::Font(font) => value.font = font,
             Self::Size(delta) => {
@@ -122,7 +126,7 @@ pub(super) fn draw(s: &mut Scene, l: Layout, x: f32, y: f32, d: &Detail<'_>) {
 }
 
 fn general(s: &mut Scene, p: Settings, x: f32, y: f32) {
-    for (i, (title, description, on, setting)) in [
+    let rows = [
         (
             "启动时打开主机列表",
             "启动后直接选主机，不会自动连接。",
@@ -147,28 +151,60 @@ fn general(s: &mut Scene, p: Settings, x: f32, y: f32) {
             p.motion,
             Setting::Motion,
         ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let top = y + 65. + i as f32 * 85.;
+        (
+            "选中即复制",
+            "选中终端文字后，松开鼠标自动复制。",
+            p.copy_on_select,
+            Setting::CopyOnSelect,
+        ),
+        (
+            "右键即粘贴",
+            "右键粘贴文字，粘贴截图请按 ⌘V。",
+            p.right_click_paste,
+            Setting::RightClickPaste,
+        ),
+    ];
+    // Round each boundary rather than accumulating fractional pixels.
+    let row_height = 340. / rows.len() as f32;
+    let edge = |i: usize| y + 65. + (i as f32 * row_height).round();
+    for (i, (title, description, on, setting)) in rows.into_iter().enumerate() {
+        let top = edge(i);
+        let height = edge(i + 1) - top;
         if i > 0 {
             s.block(rect(x, top, 442., 1.), 0., RULE);
         }
-        s.ui(x, top + 17., title, 15., BRIGHT, true);
-        s.ui(x, top + 44., description, 13., QUIET, false);
+        s.text(
+            rect(x, top + 6., 380., 22.),
+            title,
+            14.,
+            BRIGHT,
+            false,
+            true,
+        );
+        s.text(
+            rect(x, top + 28., 380., 22.),
+            description,
+            12.,
+            QUIET,
+            false,
+            false,
+        );
+        let switch_y = top + ((height - 23.) / 2.).round();
         s.block(
-            rect(x + 400., top + 31., 40., 23.),
+            rect(x + 400., switch_y, 40., 23.),
             11.5,
             if on { MINT } else { 0x647289 },
         );
         s.dot(
             x + if on { 420. } else { 403. },
-            top + 34.,
+            switch_y + 3.,
             17.,
             if on { INK } else { 0xffffff },
         );
-        s.hit(rect(x - 5., top + 4., 452., 77.), Action::Change(setting));
+        s.hit(
+            rect(x - 5., top + 2., 452., height - 4.),
+            Action::Change(setting),
+        );
     }
 }
 
@@ -381,11 +417,15 @@ mod tests {
             let l = Layout::new(w, h, 1.);
             let general = settings_sheet(l, Section::General, false);
             check_hits(&general, l);
+            let motion = hit(&general, Action::Change(Setting::Motion));
+            assert!(general.nodes.iter().any(|n| inside(n.r, motion)
+                && matches!(&n.shape, Shape::Label { value, .. } if value == "界面动效")));
             for field in [
-                Setting::Motion,
                 Setting::Sidebar,
                 Setting::StartHosts,
                 Setting::Recent,
+                Setting::CopyOnSelect,
+                Setting::RightClickPaste,
                 Setting::Reset(Section::General),
             ] {
                 hit(&general, Action::Change(field));
@@ -510,10 +550,13 @@ mod tests {
             Setting::StartHosts,
             Setting::Sidebar,
             Setting::Recent,
+            Setting::CopyOnSelect,
+            Setting::RightClickPaste,
         ]
         .into_iter()
         .fold(defaults, |p, setting| setting.apply(p));
         assert!(!general.motion && general.start_hosts && !general.sidebar && !general.show_recent);
+        assert!(!general.copy_on_select && !general.right_click_paste);
         let appearance = |p| {
             Setting::Size(i8::MAX).apply(
                 Setting::Font(FontChoice::JetBrainsNerd)
@@ -528,6 +571,18 @@ mod tests {
             appearance(defaults)
         );
         assert_eq!(Setting::Reset(Section::Appearance).apply(all), general);
+    }
+
+    #[test]
+    fn mouse_preferences_default_on_and_toggle_independently() {
+        let defaults = Settings::default();
+        assert!(defaults.copy_on_select && defaults.right_click_paste);
+        let manual_copy = Setting::CopyOnSelect.apply(defaults);
+        assert!(!manual_copy.copy_on_select && manual_copy.right_click_paste);
+        let manual_paste = Setting::RightClickPaste.apply(defaults);
+        assert!(manual_paste.copy_on_select && !manual_paste.right_click_paste);
+        assert_eq!(Setting::CopyOnSelect.apply(manual_copy), defaults);
+        assert_eq!(Setting::RightClickPaste.apply(manual_paste), defaults);
     }
 
     #[test]
@@ -548,39 +603,48 @@ mod tests {
                     },
                     CW,
                 );
-                let s = frame(
+                let mut s = frame(
                     l,
                     Chrome {
+                        preview_phase: Some(0.),
+                        forwards: 0,
                         tabs: &[],
                         active_tab: 0,
                         recent: &recent,
                         remote: None,
-                        motion: true,
                         notice: "",
                     },
                 );
-                let motion = hit(&s, Action::Change(Setting::Motion));
+                assert!(inside(hit(&s, Action::NewTab), l.strip()));
+                let sidebar = l.sidebar();
+                assert!(!s.nodes.iter().any(|n| sidebar.contains(n.r.x, n.r.y)
+                    && matches!(&n.shape, Shape::Label { value, .. }
+                        if matches!(value.as_str(), "体验终端" | "新建连接" | "⌘N" | "界面动效"))));
+                s.hits.retain(|(r, _)| inside(*r, sidebar));
+                check_hits(&s, l);
+                assert!(!s.hits.iter().any(|(_, action)| matches!(
+                    action,
+                    Action::New | Action::Change(Setting::Motion)
+                )));
+                let hosts = hit(&s, Action::Hosts);
+                let forwards = hit(&s, Action::Forward(ForwardAction::Open));
+                assert!(hosts.y + hosts.h <= forwards.y);
                 let help = hit(&s, Action::Help);
                 let settings = hit(&s, Action::Settings);
-                assert!(motion.y + motion.h <= help.y && help.y + help.h <= settings.y);
-                assert!(inside(settings, rect(0., 0., l.side, h)));
-                let mut count = 0;
-                for &(r, a) in &s.hits {
-                    if matches!(a, Action::Recent(_) | Action::Forget(_)) {
-                        assert!(r.y + r.h <= motion.y);
-                        count += 1;
+                assert!(hosts.y + hosts.h <= help.y && help.y + help.h <= settings.y);
+                if show_recent {
+                    for i in 0..recent.len() {
+                        for action in [Action::Recent(i), Action::Forget(i)] {
+                            let r = hit(&s, action);
+                            assert!(r.y >= forwards.y + forwards.h && r.y + r.h <= help.y);
+                        }
                     }
+                } else {
+                    assert!(!s.hits.iter().any(|(_, action)| matches!(
+                        action,
+                        Action::Recent(_) | Action::Forget(_)
+                    )));
                 }
-                assert_eq!(
-                    count,
-                    if !show_recent {
-                        0
-                    } else if h == 580. {
-                        4
-                    } else {
-                        10
-                    }
-                );
             }
         }
     }

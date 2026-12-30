@@ -132,7 +132,7 @@ impl Workspace {
         }
         let expanded = self.tabs[self.active].update(cx, |t, cx| {
             // Restore the exact field, including after a mouse-based tab switch.
-            if t.panel == Some(Panel::New)
+            if matches!(t.panel, Some(Panel::New | Panel::Forwards))
                 && let Some(index) = t
                     .fields
                     .iter()
@@ -141,6 +141,10 @@ impl Workspace {
                 t.next_focus = index;
             }
             t.front = false;
+            t.glow.clear();
+            t.title_bar.cancel();
+            t.path_link.reset();
+            t.selecting = None;
             t.header = Vec::new();
             t.ime.update(cx, |ime, cx| ime.clear(cx));
             t.expanded

@@ -2,17 +2,31 @@
 //! Each SSH session needs a fresh Terminal so partially received sequences cannot leak.
 use std::{sync::mpsc, time::Instant};
 
-use crate::settings::Theme;
+use crate::{
+    palette::{SELECTION_DELIMITERS, color},
+    settings::Theme,
+};
 use alacritty_terminal::{
     Term,
     event::{Event, EventListener},
     grid::{Dimensions, Scroll},
+    index::{Column, Line, Point, Side},
+    selection::{Selection, SelectionType},
     term::{
-        Config, MIN_COLUMNS, MIN_SCREEN_LINES, Osc52, TermMode, cell::Flags, color::Colors,
-        point_to_viewport,
+        Config, MIN_COLUMNS, MIN_SCREEN_LINES, Osc52, TermMode,
+        cell::{Cell, Flags, LineLength},
+        color::Colors,
+        point_to_viewport, viewport_to_point,
     },
     vte::ansi::{Color, CursorShape, Processor, Rgb},
 };
+
+mod activity;
+mod inline;
+mod media;
+mod path;
+pub use path::PathHit;
+pub const INLINE_ROWS: usize = 8;
 
 struct Palette {
     fg: u32,
@@ -107,9 +121,13 @@ impl EventListener for Responses {
 
 pub struct Terminal {
     parser: Processor,
+    activity: activity::Activity,
+    media: media::Media,
+    inline: inline::Inline,
     term: Term<Responses>,
     responses: mpsc::Receiver<Event>,
     palette: &'static Palette,
+    selection_bg: u32,
 }
 
 impl Terminal {
@@ -118,18 +136,24 @@ impl Terminal {
         let config = Config {
             scrolling_history: 10_000,
             osc52: Osc52::Disabled,
+            semantic_escape_chars: SELECTION_DELIMITERS.into(),
             ..Config::default()
         };
         Self {
             parser: Processor::new(),
+            activity: activity::Activity::default(),
+            media: media::Media::default(),
+            inline: inline::Inline::default(),
             term: Term::new(config, &Size::new(cols, rows), Responses(tx)),
             responses: rx,
             palette: &TIDE,
+            selection_bg: color(Theme::Tide, 0x285061),
         }
     }
 
     /// Existing cells retain their original color specifiers, including in scrollback.
     pub fn set_theme(&mut self, theme: Theme) {
+        self.selection_bg = color(theme, 0x285061);
         self.palette = match theme {
             Theme::Tide => &TIDE,
             Theme::Graphite => &GRAPHITE,
@@ -139,12 +163,37 @@ impl Terminal {
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.term.resize(Size::new(cols, rows));
+        self.activity.invalidate();
+        self.clear_evicted_selection();
     }
 
     /// Use the same parser across packets. It buffers partial UTF-8, CSI, and OSC input.
     pub fn feed(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
         self.finish_timed_out_update();
-        self.parser.advance(&mut self.term, data);
+        let was_alternate = self.alternate();
+        self.media.feed(data, |part| {
+            if let media::Part::Text(bytes) = part {
+                self.activity.feed(bytes);
+                self.parser.advance(&mut self.term, bytes);
+                return;
+            }
+            // Flush any pending DEC synchronized output before reserving grid
+            // cells, so the marker follows all preceding text and cursor moves.
+            if self.parser.sync_timeout().sync_timeout().is_some() {
+                self.parser.stop_sync(&mut self.term);
+            }
+            self.activity.invalidate();
+            if let media::Part::Inline(bytes) = part {
+                self.inline.place(&mut self.term, bytes);
+            } else {
+                self.parser
+                    .advance(&mut self.term, b"\r\n[Preview unavailable]\r\n");
+            }
+        });
+        if was_alternate && !self.alternate() {
+            self.activity = activity::Activity::default();
+        }
+        self.clear_evicted_selection();
         self.replies()
     }
 
@@ -167,6 +216,8 @@ impl Terminal {
             .is_some_and(|end| end <= Instant::now())
         {
             self.parser.stop_sync(&mut self.term);
+            self.activity.invalidate();
+            self.clear_evicted_selection();
             true
         } else {
             false
@@ -215,6 +266,125 @@ impl Terminal {
         self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
+    /// Convert the mouse position into scrollback coordinates. A double-width
+    /// glyph has a single left and right edge, even though it spans two cells.
+    fn selection_anchor(&self, col: usize, row: usize, right_half: bool) -> (Point, Side) {
+        let grid = self.term.grid();
+        let point = viewport_to_point(
+            grid.display_offset(),
+            Point::new(
+                row.min(grid.screen_lines() - 1),
+                Column(col.min(grid.columns() - 1)),
+            ),
+        );
+        let flags = grid[point].flags;
+        let side = if flags.contains(Flags::WIDE_CHAR_SPACER)
+            || (right_half && !flags.contains(Flags::WIDE_CHAR))
+        {
+            Side::Right
+        } else {
+            Side::Left
+        };
+        (point, side)
+    }
+
+    pub fn begin_selection(&mut self, col: usize, row: usize, right_half: bool, clicks: usize) {
+        let (mut point, side) = self.selection_anchor(col, row, right_half);
+        let grid = self.term.grid();
+        if clicks == 2 && point.column.0 > 0 && grid[point].flags.contains(Flags::WIDE_CHAR_SPACER)
+        {
+            point.column -= 1;
+        }
+        let ch = grid[point].c;
+        let ty = match clicks {
+            0 | 1 => SelectionType::Simple,
+            // Selecting a separator must not capture the words on both sides.
+            2 if SELECTION_DELIMITERS.contains(ch) => SelectionType::Simple,
+            2 => SelectionType::Semantic,
+            _ => SelectionType::Lines,
+        };
+        let mut selection = Selection::new(ty, point, side);
+        if clicks == 2 && ty == SelectionType::Simple && !ch.is_whitespace() {
+            selection.include_all();
+        }
+        self.term.selection = Some(selection);
+    }
+
+    pub fn extend_selection(&mut self, col: usize, row: usize, right_half: bool) {
+        let (point, side) = self.selection_anchor(col, row, right_half);
+        if let Some(selection) = self.term.selection.as_mut() {
+            selection.update(point, side);
+        }
+    }
+
+    // A still-held drag can outlive its anchor in the bounded scrollback. Drop
+    // it before the next mouse event can select unrelated rows from the new top.
+    fn clear_evicted_selection(&mut self) {
+        if self
+            .term
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.intersects_range(..self.term.topmost_line()))
+        {
+            self.clear_selection();
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.term.selection = None;
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.term
+            .selection
+            .as_ref()
+            .is_some_and(|selection| !selection.is_empty())
+    }
+
+    /// Alacritty's raw string extraction includes SGR-concealed characters. Use
+    /// its native range, but copy the same visible glyphs we draw on screen.
+    pub fn selected_text(&self) -> Option<String> {
+        let range = self.term.selection.as_ref()?.to_range(&self.term)?;
+        let grid = self.term.grid();
+        let mut text = String::new();
+        for line in (range.start.line.0..=range.end.line.0).map(Line) {
+            let row = &grid[line];
+            let mut first = if line == range.start.line {
+                range.start.column.0
+            } else {
+                0
+            };
+            if first > 0 && row[Column(first)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                first -= 1;
+            }
+            let end = if line == range.end.line {
+                range.end.column.0 + 1
+            } else {
+                grid.columns()
+            };
+            for col in first..end.min(row.line_length().0) {
+                let cell = &row[Column(col)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let (ch, combining) = visible_glyph(cell);
+                text.push(ch);
+                text.extend(combining.iter().copied());
+                if ch == ' ' && cell.flags.contains(Flags::WIDE_CHAR) {
+                    text.push(' ');
+                }
+            }
+            if line != range.end.line && !row[grid.last_column()].flags.contains(Flags::WRAPLINE) {
+                text.push('\n');
+            }
+        }
+        text.truncate(text.trim_end_matches('\n').len());
+        (!text.trim().is_empty()).then_some(text)
+    }
+
     /// Build just the visible rows. Fixed-width ASCII can be shaped as a single run.
     /// Isolate wide/combined glyphs so a fallback font cannot shift subsequent columns.
     pub fn screen(&self) -> Screen {
@@ -250,16 +420,14 @@ impl Terminal {
             if flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
             }
+            if view.selection.is_some_and(|range| {
+                range.contains_cell(&entry, view.cursor.point, CursorShape::Beam)
+            }) {
+                fg = self.palette.fg;
+                bg = self.selection_bg;
+            }
             let bold = flags.contains(Flags::BOLD);
-            // The grid already accounts for tab stops. Never expand tabs again in the text shaper.
-            let masked = cell.c.is_control()
-                || flags.intersects(Flags::HIDDEN | Flags::LEADING_WIDE_CHAR_SPACER);
-            let ch = if masked { ' ' } else { cell.c };
-            let combining = if masked {
-                &[][..]
-            } else {
-                cell.zerowidth().unwrap_or_default()
-            };
+            let (ch, combining) = visible_glyph(cell);
             let ascii = width == 1 && ch.is_ascii() && combining.is_empty();
             let col = p.column.0;
             if previous_ascii
@@ -274,7 +442,7 @@ impl Terminal {
                 let mut text = String::new();
                 text.push(ch);
                 text.extend(combining.iter().copied());
-                if masked && width == 2 {
+                if ch == ' ' && width == 2 {
                     text.push(' ');
                 }
                 row.push(Run {
@@ -304,6 +472,19 @@ impl Terminal {
             }
         }
         Screen { lines, cursor }
+    }
+}
+
+// The grid already accounts for tab stops. Never expand tabs again in the text shaper.
+fn visible_glyph(cell: &Cell) -> (char, &[char]) {
+    if cell.c.is_control()
+        || cell
+            .flags
+            .intersects(Flags::HIDDEN | Flags::LEADING_WIDE_CHAR_SPACER)
+    {
+        (' ', &[])
+    } else {
+        (cell.c, cell.zerowidth().unwrap_or_default())
     }
 }
 
@@ -486,5 +667,158 @@ mod tests {
         assert!(term.feed(b"\x1b]52;c;?\x07\x1b]52;c;QQ==\x07").is_empty());
         assert!(term.flush_expired().1.is_empty());
         assert_eq!(term.screen().cursor, Some((0, 0)));
+    }
+
+    #[test]
+    fn double_click_selects_entire_path_even_when_wrapped() {
+        let mut term = Terminal::new(10, 5);
+        let path = "/work/demo-team/a_1.tsv";
+        term.feed(format!("$ pwd\r\n{path}\r\n$ ").as_bytes());
+        for i in 0..path.len() {
+            term.begin_selection(i % 10, 1 + i / 10, true, 2);
+            assert_eq!(term.selected_text().as_deref(), Some(path), "byte {i}");
+        }
+        term.begin_selection(1, 0, false, 2);
+        assert!(!term.has_selection());
+        term.begin_selection(4, 0, false, 3);
+        assert_eq!(term.selected_text().as_deref(), Some("$ pwd"));
+        term.extend_selection(3, 2, false);
+        assert_eq!(term.selected_text().unwrap(), format!("$ pwd\n{path}"));
+    }
+
+    #[test]
+    fn double_click_respects_punctuation_on_both_halves_of_a_wide_cell() {
+        let mut term = Terminal::new(30, 2);
+        term.feed("path：/tmp/示例；next".as_bytes());
+        for col in [4, 5] {
+            term.begin_selection(col, 0, false, 2);
+            assert_eq!(term.selected_text().as_deref(), Some("："));
+        }
+        for col in 6..15 {
+            term.begin_selection(col, 0, false, 2);
+            assert_eq!(term.selected_text().as_deref(), Some("/tmp/示例"));
+        }
+    }
+
+    #[test]
+    fn drag_uses_cell_edges_in_both_directions_and_preserves_hard_breaks() {
+        let mut term = Terminal::new(10, 3);
+        term.feed(b"abc def\r\nghi");
+        term.begin_selection(1, 0, true, 1);
+        assert!(!term.has_selection());
+        assert!(term.selected_text().is_none());
+        term.extend_selection(2, 1, false);
+        assert_eq!(term.selected_text().as_deref(), Some("c def\ngh"));
+        term.begin_selection(2, 1, false, 1);
+        term.extend_selection(1, 0, true);
+        assert_eq!(term.selected_text().as_deref(), Some("c def\ngh"));
+        term.clear_selection();
+        assert!(!term.has_selection());
+        term.extend_selection(1, 0, false);
+        assert!(term.selected_text().is_none());
+    }
+
+    #[test]
+    fn wide_glyphs_and_combining_marks_copy_once_with_correct_cell_widths() {
+        let mut term = Terminal::new(10, 3);
+        term.feed("A中e\u{301}Z".as_bytes());
+        term.begin_selection(1, 0, true, 1);
+        term.extend_selection(2, 0, false);
+        assert_eq!(term.selected_text().as_deref(), Some("中"));
+        term.extend_selection(3, 0, true);
+        assert_eq!(term.selected_text().as_deref(), Some("中e\u{301}"));
+        term.begin_selection(2, 0, false, 2);
+        assert_eq!(term.selected_text().as_deref(), Some("A中e\u{301}Z"));
+        let mut wrapped = Terminal::new(5, 3);
+        wrapped.feed("demo测试".as_bytes());
+        wrapped.begin_selection(1, 1, true, 2);
+        assert_eq!(wrapped.selected_text().as_deref(), Some("demo测试"));
+    }
+
+    #[test]
+    fn selection_never_copies_concealed_text_or_its_combining_marks() {
+        let mut term = Terminal::new(20, 2);
+        term.feed("a\x1b[8m中e\u{301}\x1b[0mb".as_bytes());
+        term.begin_selection(0, 0, false, 3);
+        assert_eq!(term.selected_text().as_deref(), Some("a   b"));
+        term.begin_selection(1, 0, false, 1);
+        term.extend_selection(3, 0, true);
+        assert!(term.selected_text().is_none());
+    }
+
+    #[test]
+    fn selection_follows_history_but_not_other_screens_or_sessions() {
+        let mut term = Terminal::new(10, 2);
+        term.feed(b"first\r\nsecond\r\nthird");
+        term.scroll(1);
+        term.begin_selection(3, 0, true, 2);
+        assert_eq!(term.selected_text().as_deref(), Some("first"));
+        term.feed(b"\r\nfourth");
+        term.bottom();
+        assert_eq!(term.selected_text().as_deref(), Some("first"));
+        assert!(!Terminal::new(10, 2).has_selection());
+        term.feed(b"\x1b[?1049h");
+        assert!(!term.has_selection());
+    }
+
+    #[test]
+    fn pending_drag_cannot_revive_evicted_scrollback() {
+        let mut term = Terminal::new(6, 2);
+        term.feed(b"first\r\nsecond");
+        term.begin_selection(2, 0, false, 1);
+        term.feed(&b"\r\nnew".repeat(10_002));
+        term.scroll(i32::MAX);
+        term.extend_selection(usize::MAX, usize::MAX, true);
+        assert!(!term.has_selection());
+        assert!(term.selected_text().is_none());
+        assert_eq!(line(&term.screen(), 0), "new");
+        term.begin_selection(0, 0, false, 1);
+        term.extend_selection(2, 1, true);
+        assert_eq!(term.selected_text().as_deref(), Some("new\nnew"));
+        // Even one expired endpoint must not silently select unrelated content.
+        term.feed(b"\r\nmore");
+        assert!(!term.has_selection());
+        assert!(term.selected_text().is_none());
+    }
+
+    #[test]
+    fn pending_drag_survives_scrolling_but_stops_at_grid_changes() {
+        let mut term = Terminal::new(8, 2);
+        term.feed(b"first\r\nsecond");
+        term.begin_selection(0, 0, false, 1);
+        term.feed(b"\r\nthird\r\nfourth");
+        term.scroll(1);
+        term.extend_selection(1, 1, true);
+        assert_eq!(term.selected_text().as_deref(), Some("first\nsecond\nth"));
+        term.resize(4, 1);
+        term.extend_selection(usize::MAX, usize::MAX, true);
+        assert!(term.selected_text().is_none());
+        term.begin_selection(0, 0, false, 1);
+        term.feed(b"\x1b[?1049h\x1b[Htest");
+        term.extend_selection(2, 0, true);
+        assert!(term.selected_text().is_none());
+        term.begin_selection(1, 0, false, 2);
+        assert_eq!(term.selected_text().as_deref(), Some("test"));
+        term.feed(b"\x1b[?1049l");
+        term.extend_selection(3, 0, true);
+        assert!(term.selected_text().is_none());
+    }
+
+    #[test]
+    fn selection_highlight_respects_theme_and_does_not_rewrite_ansi() {
+        let mut term = Terminal::new(20, 2);
+        term.feed(b"a \x1b[7;31mtest\x1b[0m z");
+        term.begin_selection(4, 0, true, 2);
+        for theme in [Theme::Tide, Theme::Graphite, Theme::Daylight] {
+            term.set_theme(theme);
+            let s = term.screen();
+            let run = &s.lines[0][1];
+            assert_eq!((run.col, run.cells, run.text.as_str()), (2, 4, "test"));
+            assert_eq!(run.bg, color(theme, 0x285061));
+            assert_eq!(run.fg, term.palette.fg);
+            assert_eq!(s.lines[0][2].bg, term.palette.bg);
+        }
+        term.clear_selection();
+        assert_eq!(term.screen().lines[0][1].bg, DAYLIGHT.ansi[1]);
     }
 }

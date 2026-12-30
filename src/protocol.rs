@@ -6,23 +6,29 @@ pub struct Profile {
     pub user: String,
     pub key_file: Option<String>,
 }
+pub(crate) fn normalize_host(host: &str) -> Option<String> {
+    let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.is_empty() || host.len() > 253 || host.starts_with('-') {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Some(ip.to_string());
+    }
+    let name = host.trim_end_matches('.');
+    (!name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+    .then(|| name.to_ascii_lowercase())
+}
 impl Profile {
     pub fn parse(host: &str, port: &str, user: &str, key: &str) -> Result<Self, &'static str> {
-        let mut host = host.trim();
-        if let Some(addr) = host.strip_prefix('[').and_then(|a| a.strip_suffix(']')) {
-            host = addr;
-        }
+        let normal = normalize_host(host).ok_or("请填写主机名或 IP，用户名和端口请分开填写")?;
         let user = user.trim();
-        if host.is_empty()
-            || host.len() > 253
-            || host.starts_with('-')
-            || (!host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-                && host.parse::<std::net::Ipv6Addr>().is_err())
-        {
-            return Err("请填写主机名或 IP，用户名和端口请分开填写");
-        }
         let port = port
             .trim()
             .parse::<u16>()
@@ -43,13 +49,6 @@ impl Profile {
                 || key.chars().any(char::is_control))
         {
             return Err("私钥文件请使用绝对路径或以 ~/ 开头");
-        }
-        let normal = host
-            .parse::<std::net::IpAddr>()
-            .map(|a| a.to_string())
-            .unwrap_or_else(|_| host.trim_end_matches('.').to_ascii_lowercase());
-        if normal.is_empty() {
-            return Err("主机名无效");
         }
         Ok(Self {
             host: normal,
@@ -77,7 +76,56 @@ pub struct Recent {
     pub profile: Profile,
     pub name: String,
 }
+/// Each rule belongs to one verified SSH session. The bind address is
+/// deliberately absent: the listener always requests IPv4 loopback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ForwardKind {
+    Local,
+    Remote,
+    Dynamic,
+    Http,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForwardSpec {
+    pub kind: ForwardKind,
+    pub port: u16,
+    pub host: String,
+    pub target: u16,
+}
+
+impl ForwardSpec {
+    pub fn parse(
+        kind: ForwardKind,
+        port: &str,
+        host: &str,
+        target: &str,
+    ) -> Result<Self, &'static str> {
+        let number = |s: &str| {
+            let s = s.trim();
+            s.parse::<u16>()
+                .ok()
+                .filter(|p| *p > 0 && s.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let port = number(port).ok_or("监听端口范围为 1–65535")?;
+        let (host, target) = if matches!(kind, ForwardKind::Dynamic | ForwardKind::Http) {
+            (String::new(), 0)
+        } else {
+            let target = number(target).ok_or("目标端口范围为 1–65535")?;
+            let host = normalize_host(host).ok_or("目标地址请填写主机名或 IP")?;
+            (host, target)
+        };
+        Ok(Self {
+            kind,
+            port,
+            host,
+            target,
+        })
+    }
+}
 pub enum Input {
+    Forward(u64, ForwardSpec),
+    StopForward(u64),
     Files(Box<crate::files::Job>),
     Data(Vec<u8>),
     Resize(u16, u16),
@@ -86,6 +134,8 @@ pub enum Input {
     Close,
 }
 pub enum Event {
+    Forwarded(u64),
+    ForwardStopped(u64, Option<String>),
     Files(crate::files::Update),
     Status(String),
     HostKey {

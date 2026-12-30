@@ -6,6 +6,7 @@ mod file_promise;
 mod files;
 mod motion;
 mod palette;
+mod preview_render;
 mod protocol;
 mod settings;
 mod sftp;
@@ -17,6 +18,23 @@ mod vault;
 use gpui::{
     App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px, size,
 };
+
+#[cfg(target_os = "macos")]
+fn native_view(
+    window: &gpui::Window,
+    _: objc2_foundation::MainThreadMarker,
+) -> Option<objc2::rc::Retained<objc2_app_kit::NSView>> {
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSView;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(raw) = handle.as_raw() else {
+        return None;
+    };
+    // SAFETY: the AppKit handle borrows this live GPUI NSView. Retain it
+    // only for the current window operation, always on the main thread.
+    unsafe { Retained::retain(raw.ns_view.cast::<NSView>().as_ptr()) }
+}
 
 fn open_workspace(
     cx: &mut App,
@@ -30,6 +48,9 @@ fn open_workspace(
     cx.open_window(
         WindowOptions {
             window_bounds,
+            // The custom strip handles both zoom clicks and native drag initiation.
+            // Don't let AppKit consume the gesture before GPUI receives it.
+            app_owns_titlebar_drag: true,
             window_min_size: Some(size(px(880.), px(580.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("TideTTY".into()),

@@ -213,6 +213,10 @@ impl Field {
         self.drag = false;
         cx.notify();
     }
+    pub fn set_selected(&mut self, value: String, cx: &mut Context<Self>) {
+        self.set(value, cx);
+        self.edit.select(0..self.edit.text.len());
+    }
     pub fn take(&mut self, cx: &mut Context<Self>) -> String {
         let text = std::mem::take(&mut self.edit.text);
         self.set(String::new(), cx);

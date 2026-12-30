@@ -120,9 +120,6 @@ impl Tide {
             prefs.settings = next;
             prefs.save_failed = failed;
         }
-        if failed && self.panel != Some(Panel::Settings) {
-            self.notice = "设置未能保存，仅本次生效".into();
-        }
         cx.set_global(prefs);
     }
 

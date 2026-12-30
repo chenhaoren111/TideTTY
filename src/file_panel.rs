@@ -43,7 +43,7 @@ pub(super) fn toggle(s: &mut Scene, l: Layout, m: &Chrome) {
     let small = l.w < 960.;
     let width = if small { 30. } else { 78. };
     let x = l.w - 96. - width;
-    tab_bar(s, l.strip().x + 48., x, m);
+    tab_bar(s, l.strip().x + 48., x, m, l.settings.motion);
     let active = l.files_width > 0.;
     let c = if active { MINT } else { QUIET };
     let r = rect(x, 12., width, 32.);
@@ -106,7 +106,11 @@ pub fn file_panel(s: &mut Scene, l: Layout, b: &Browser) {
         .enumerate()
     {
         let xx = x - 3. + i as f32 * 34.;
-        let enabled = ready && (action != F::Up || (!b.path.is_empty() && b.path != "/"));
+        let enabled = match action {
+            F::Up => b.parent_path().is_some(),
+            F::Home => ready || b.reading(),
+            _ => ready,
+        };
         s.icon(
             xx + 6.,
             top + 104.,
@@ -121,13 +125,13 @@ pub fn file_panel(s: &mut Scene, l: Layout, b: &Browser) {
     s.ui(
         right - 86.,
         top + 101.,
-        if b.hidden {
+        if b.showing_hidden() {
             "收起隐藏文件"
         } else {
             "显示隐藏文件"
         },
         12.,
-        if b.hidden { MINT } else { QUIET },
+        if b.showing_hidden() { MINT } else { QUIET },
         false,
     );
     if ready {
@@ -153,19 +157,40 @@ pub fn file_panel(s: &mut Scene, l: Layout, b: &Browser) {
     }
     for (i, e) in entries[first..end].iter().enumerate() {
         let y = top + 140. + ROW * i as f32;
+        let located = b.located.as_deref() == Some(e.name.as_str());
+        if located {
+            s.block(
+                rect(x - 6., y + 1., right - x + 12., ROW - 2.),
+                7.,
+                0x223b40,
+            );
+        }
+        let can_preview = e.kind == Kind::File && crate::files::previewable(&e.name);
         let (icon, c, tail) = match e.kind {
-            Kind::Directory => (FOLDER, BLUE, OPEN),
+            Kind::Directory => (FOLDER, BLUE, DOWN),
+            Kind::File if can_preview => (
+                "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM3 17l6-6 4 4 3-3 5 5M16 8h.1",
+                MINT,
+                DOWN,
+            ),
             Kind::File => (FILE, QUIET, DOWN),
             Kind::Link => (LINK, LILAC, OPEN),
             Kind::Other => (FILE, DIM, ""),
         };
-        s.icon(x, y + 8., 16., icon, c);
-        let width = right - x - 24. - if e.kind == Kind::File { 98. } else { 26. };
+        s.icon(x, y + 8., 16., icon, if located { MINT } else { c });
+        let width = right
+            - x
+            - 24.
+            - match e.kind {
+                Kind::File => 98.,
+                Kind::Directory => 60.,
+                _ => 26.,
+            };
         s.text(
             rect(x + 24., y + 5., width, 22.),
             tab_caption(&e.name, (width / 8.) as usize),
             13.,
-            FG,
+            if located { MINT } else { FG },
             true,
             false,
         );
@@ -181,6 +206,29 @@ pub fn file_panel(s: &mut Scene, l: Layout, b: &Browser) {
                 false,
             );
         }
+        // The folder name opens it. A separate download affordance saves
+        // the whole tree without navigating into it.
+        if can_preview && ready {
+            s.hit(
+                rect(right - 24., y, 29., ROW),
+                Action::Files(F::SaveAs(first + i)),
+            );
+        }
+        if e.kind == Kind::Directory {
+            s.icon(
+                right - 45.,
+                y + 9.,
+                14.,
+                OPEN,
+                if ready { QUIET } else { DIM },
+            );
+            if ready {
+                s.hit(
+                    rect(right - 24., y, 29., ROW),
+                    Action::Files(F::SaveAs(first + i)),
+                );
+            }
+        }
         if !tail.is_empty() {
             s.icon(
                 right - 17.,
@@ -190,10 +238,17 @@ pub fn file_panel(s: &mut Scene, l: Layout, b: &Browser) {
                 if ready { QUIET } else { DIM },
             );
             if ready {
-                s.hit(
-                    rect(x - 5., y, right - x + 10., ROW),
-                    Action::Files(F::Enter(first + i)),
-                );
+                if e.kind == Kind::Directory || can_preview {
+                    s.hit(
+                        rect(x - 5., y, right - x - 19., ROW),
+                        Action::Files(F::Enter(first + i)),
+                    );
+                } else {
+                    s.hit(
+                        rect(x - 5., y, right - x + 10., ROW),
+                        Action::Files(F::Enter(first + i)),
+                    );
+                }
             }
         }
     }
@@ -204,7 +259,7 @@ pub fn file_panel(s: &mut Scene, l: Layout, b: &Browser) {
         text = "请选择本机位置…".into();
     }
     if text.is_empty() && !b.path.is_empty() {
-        text = "拖入上传，拖出到访达下载".into();
+        text = "拖到此处存入「下载」或拖出到访达".into();
     }
     let usable = right - x - if busy { 58. } else { 0. };
     s.text(
@@ -248,6 +303,17 @@ pub fn file_panel(s: &mut Scene, l: Layout, b: &Browser) {
             format!("{}–{} / {} 项", first + 1, end, entries.len())
         };
         s.ui(x, bottom - 33., count, 12., DIM, false);
+        if can_upload && !b.message.is_empty() {
+            // Keep the drop destination discoverable after a transfer.
+            s.ui(
+                right - 153.,
+                bottom - 33.,
+                "拖到此处下载",
+                12.,
+                QUIET,
+                false,
+            );
+        }
         for (xx, enabled, path, next) in [
             (right - 62., first > 0, PREV, false),
             (right - 28., end < entries.len(), NEXT, true),
@@ -273,6 +339,56 @@ pub fn file_panel(s: &mut Scene, l: Layout, b: &Browser) {
 mod tests {
     use super::*;
     use crate::files::Entry;
+    #[test]
+    fn located_dotfile_is_visible_and_highlighted_until_leaving_the_folder() {
+        use crate::files::{Operation, Update};
+        let l = Layout::new(880., 580., 1.).with_files(true);
+        let mut b = Browser {
+            open: true,
+            ..Browser::default()
+        };
+        let reveal = || {
+            let mut entries: Vec<_> = (0..75)
+                .map(|i| Entry {
+                    name: format!("file-{i:03}"),
+                    kind: Kind::File,
+                    size: None,
+                })
+                .collect();
+            entries.push(Entry {
+                name: ".sample".into(),
+                kind: Kind::File,
+                size: Some(12),
+            });
+            Update::Located {
+                path: "/work".into(),
+                entries,
+                name: ".sample".into(),
+            }
+        };
+        b.start(Operation::Reveal("/work/.sample".into()));
+        b.update(reveal());
+        assert!(!b.hidden && b.showing_hidden());
+        assert_eq!(b.visible()[b.offset].name, ".sample");
+        let mut s = Scene::default();
+        file_panel(&mut s, l, &b);
+        assert!(s.nodes.iter().any(
+            |n| matches!(&n.shape,Shape::Label{value,color,..} if value==".sample" && *color==MINT)
+        ));
+        b.toggle_hidden();
+        assert!(b.located.is_none() && !b.showing_hidden());
+        assert_eq!(b.visible().len(), 75);
+        b.update(reveal());
+        b.update(Update::Directory {
+            path: "/data".into(),
+            entries: vec![],
+        });
+        assert!(b.located.is_none() && !b.showing_hidden());
+        b.update(reveal());
+        b.release_listings();
+        assert!(b.located.is_none() && !b.showing_hidden());
+    }
+
     #[test]
     fn file_panel_fits_small_and_large_windows_without_overlapping_terminal() {
         let browser = Browser {

@@ -60,7 +60,7 @@ fn scene_preview(
             TabState::Draft,
         )
     } else {
-        ("体验终端", TabState::Demo)
+        ("主页", TabState::Demo)
     };
     let active_tab = tabs.len() as u64 + 1;
     tabs.push(TabInfo::new(active_tab, title.into(), state));
@@ -68,11 +68,12 @@ fn scene_preview(
     let mut scene = frame(
         l,
         Chrome {
+            preview_phase: Some(0.),
+            forwards: 0,
             tabs: &tabs,
             active_tab,
             recent: &[],
             remote: None,
-            motion: options.motion,
             notice: "",
         },
     );
@@ -119,43 +120,127 @@ fn scene_preview(
     svg(scene)
 }
 
-fn workspace_preview(theme: settings::Theme, show_files:bool) -> String {
+enum WorkspaceView {
+    Terminal,
+    Files,
+    Forwards,
+    Glow(f32),
+}
+
+fn example_forwards() -> ForwardList {
+    use protocol::{ForwardKind, ForwardSpec};
+    let rows = [
+        (
+            ForwardKind::Local,
+            "18888",
+            "lab.example",
+            "8888",
+            ForwardStatus::On,
+        ),
+        (
+            ForwardKind::Remote,
+            "13000",
+            "127.0.0.1",
+            "3000",
+            ForwardStatus::Off,
+        ),
+        (ForwardKind::Dynamic, "1080", "", "", ForwardStatus::On),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (kind, port, host, target, status))| ForwardRow {
+        id: i as i64 + 1,
+        spec: ForwardSpec::parse(kind, port, host, target).unwrap(),
+        status,
+        attempt: i as u64 + 1,
+    })
+    .collect();
+    ForwardList {
+        rows,
+        ..Default::default()
+    }
+}
+
+fn workspace_preview(theme: settings::Theme, view: WorkspaceView) -> String {
+    let show_files = matches!(view, WorkspaceView::Files);
+    let forwards = match view {
+        WorkspaceView::Terminal => ForwardList::default(),
+        _ => example_forwards(),
+    };
+    let phase = match view {
+        WorkspaceView::Glow(phase) => phase,
+        _ => 0.16,
+    };
     let options = settings::Settings {
         theme,
         ..Default::default()
     };
-    let layout = Layout::new(1140., 710., 1.).configured(options, CW).with_files(show_files);
+    let layout = Layout::new(1140., 710., 1.)
+        .configured(options, CW)
+        .with_files(show_files);
     let mut tabs = [
         TabInfo::new(1, "计算集群".into(), TabState::Live),
         TabInfo::new(2, "计算集群".into(), TabState::Live),
         TabInfo::new(3, "文件服务器".into(), TabState::Live),
     ];
     number_tabs(&mut tabs);
+    tabs[0].busy = matches!(view, WorkspaceView::Files | WorkspaceView::Glow(_));
     let recent = ["tide.example", "files.example", "gpu04.example"]
-        .into_iter().zip(["计算集群","文件服务器","GPU 04"]).map(|(host,name)|protocol::Recent {
-            name:name.into(),profile:protocol::Profile::parse(host, "22", "guest", "").unwrap()
-        }).collect::<Vec<_>>();
+        .into_iter()
+        .zip(["计算集群", "文件服务器", "GPU 04"])
+        .map(|(host, name)| protocol::Recent {
+            name: name.into(),
+            profile: protocol::Profile::parse(host, "22", "guest", "").unwrap(),
+        })
+        .collect::<Vec<_>>();
     let mut scene = frame(
         layout,
         Chrome {
+            preview_phase:Some(phase),
+            forwards: forwards.count(),
             tabs: &tabs,
             active_tab: 2,
             recent: &recent,
             remote: Some(&recent[0].profile),
-            motion: options.motion,
             notice: "",
         },
     );
+    if matches!(view, WorkspaceView::Glow(_)) {
+        // Use the actual workspace strip, excluding the title bar's left margin.
+        scene.nodes.retain(|n| n.r.y < HEAD);
+        return svg_region(scene, 244, 896, 56);
+    }
     let mut terminal = demo::Demo::new();
     terminal.art = false;
     if show_files {
-        use files::{Browser,Entry,Kind};
-        let b=Browser{open:true,path:"/home/guest/work".into(),entries:[
-            ("demo-app",None),("docs",None),("notebooks",None),("results",None),
-            ("config.toml",Some(721)),("samples.tsv",Some(34215)),("train.py",Some(15890)),
-        ].into_iter().map(|(name,size)|Entry{name:name.into(),kind:if size.is_none(){Kind::Directory}else{Kind::File},size}).collect(),..Browser::default()};
-        file_panel(&mut scene,layout,&b);
-        terminal.key("l",true);
+        use files::{Browser, Entry, Kind};
+        let b = Browser {
+            open: true,
+            path: "/home/guest/work".into(),
+            entries: [
+                ("demo-app", None),
+                ("docs", None),
+                ("notebooks", None),
+                ("results", None),
+                ("config.toml", Some(721)),
+                ("samples.tsv", Some(34215)),
+                ("train.py", Some(15890)),
+            ]
+            .into_iter()
+            .map(|(name, size)| Entry {
+                name: name.into(),
+                kind: if size.is_none() {
+                    Kind::Directory
+                } else {
+                    Kind::File
+                },
+                size,
+            })
+            .collect(),
+            ..Browser::default()
+        };
+        file_panel(&mut scene, layout, &b);
+        terminal.key("l", true);
         for cmd in ["whoami", "pwd"] {
             terminal.write(cmd);
             terminal.key("enter", false);
@@ -166,12 +251,34 @@ fn workspace_preview(theme: settings::Theme, show_files:bool) -> String {
         terminal.key("enter", false);
     }
     welcome(&mut scene, layout, &terminal);
+    if matches!(view, WorkspaceView::Forwards) {
+        overlay(
+            &mut scene,
+            layout,
+            Dialog {
+                panel: Panel::Forwards,
+                detail: Detail {
+                    forwards: Some(&forwards),
+                    ..Default::default()
+                },
+                progress: 1.,
+                address: &recent[0].profile.address(),
+                message: "",
+                algorithm: "",
+                fingerprint: "",
+            },
+        );
+    }
     svg(scene)
 }
 
 fn svg(scene: Scene) -> String {
-    let mut out = String::from(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="710" viewBox="0 0 1140 710"><defs><clipPath id="window"><rect width="1140" height="710" rx="15"/></clipPath></defs><g clip-path="url(#window)">"#,
+    svg_region(scene, 0, 1140, 710)
+}
+
+fn svg_region(scene: Scene, x0: usize, width: usize, height: usize) -> String {
+    let mut out = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="{x0} 0 {width} {height}"><defs><clipPath id="window"><rect width="1140" height="710" rx="15"/></clipPath></defs><g clip-path="url(#window)">"#,
     );
     for Node {
         r: Rect { x, y, w, h },
@@ -216,7 +323,12 @@ fn main() -> std::io::Result<()> {
     let dir = std::env::args().nth(1).unwrap_or_else(|| "previews".into());
     let root = Path::new(&dir);
     std::fs::create_dir_all(root)?;
-    std::fs::write(root.join("TideTTY-SFTP.svg"),workspace_preview(settings::Theme::Tide,true))?;
+    for (file, view) in [
+        ("TideTTY-SFTP.svg", WorkspaceView::Files),
+        ("TideTTY-Forwards.svg", WorkspaceView::Forwards),
+    ] {
+        std::fs::write(root.join(file), workspace_preview(settings::Theme::Tide, view))?;
+    }
     std::fs::write(root.join("TideTTY.svg"), render(1., 0.))?;
     std::fs::write(root.join("TideTTY-Connect.svg"), render(1., 1.))?;
     std::fs::write(
@@ -259,8 +371,18 @@ fn main() -> std::io::Result<()> {
     ] {
         std::fs::write(
             root.join(format!("TideTTY-{name}-Workspace.svg")),
-            workspace_preview(theme,false),
+            workspace_preview(theme, WorkspaceView::Terminal),
         )?;
+    }
+    if std::env::args().any(|v| v == "--glow") {
+        // Exclude phase 1 so the first frame does not repeat at the loop point.
+        for i in 0..48 {
+            let view = WorkspaceView::Glow(i as f32 / 48.);
+            std::fs::write(
+                root.join(format!("glow{i:03}.svg")),
+                workspace_preview(settings::Theme::Tide, view),
+            )?;
+        }
     }
     if std::env::args().any(|v| v == "--motion") {
         let mut side = Spring::new(1., 0.34);

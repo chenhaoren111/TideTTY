@@ -12,6 +12,8 @@ use tokio::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+mod forward;
+
 const NETWORK: Duration = Duration::from_secs(15);
 const HUMAN: Duration = Duration::from_secs(180);
 const CANCELLED: &str = "连接已取消";
@@ -49,11 +51,8 @@ pub fn start(
                 events: &events,
                 size: dimensions(cols, rows),
             };
-            let end = tokio::select! {
-                _ = events.closed() => return,
-                result = connect(profile, pinned.as_deref(), credentials, &mut ui) => match result {
-                    Ok(message) | Err(message) => message,
-                },
+            let end = match connect(profile, pinned.as_deref(), credentials, &mut ui).await {
+                Ok(message) | Err(message) => message,
             };
             // Stop accepting input before publishing the final, ordered event.
             ui.input.close();
@@ -201,14 +200,31 @@ enum Challenge {
     },
 }
 
-struct Verifier(Option<oneshot::Sender<Challenge>>);
+struct Verifier {
+    challenge: Option<oneshot::Sender<Challenge>>,
+    routes: forward::Routes,
+}
 impl client::Handler for Verifier {
     type Error = russh::Error;
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Shell,
+        address: &str,
+        port: u32,
+        origin: &str,
+        _: u32,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        self.routes.dispatch(address, port, origin, channel, reply);
+        Ok(())
+    }
+
     async fn check_server_key(
         &mut self,
         presented: &PublicKeyOrCertificate,
     ) -> std::result::Result<bool, Self::Error> {
-        let Some(query) = self.0.take() else {
+        let Some(query) = self.challenge.take() else {
             return Ok(false);
         };
         let PublicKeyOrCertificate::PublicKey { key, .. } = presented else {
@@ -226,6 +242,7 @@ impl client::Handler for Verifier {
 }
 
 async fn dial(
+    routes: forward::Routes,
     profile: &Profile,
     pinned: Option<&str>,
     ui: &mut Ui<'_>,
@@ -238,7 +255,14 @@ async fn dial(
     let config = Arc::new(config);
     let (tx, rx) = oneshot::channel();
     let address = (profile.host.as_str(), profile.port);
-    let connecting = client::connect(config, address, Verifier(Some(tx)));
+    let connecting = client::connect(
+        config,
+        address,
+        Verifier {
+            challenge: Some(tx),
+            routes,
+        },
+    );
     tokio::pin!(connecting);
     let host = ui.wait_for("连接主机", async {
         tokio::select! {
@@ -460,7 +484,12 @@ async fn open_terminal(session: &Session, ui: &mut Ui<'_>) -> Result<Shell> {
     Ok(channel)
 }
 
-async fn interactive(session: &Session, channel: Shell, ui: &mut Ui<'_>) -> Result<String> {
+async fn interactive(
+    session: &Arc<Session>,
+    channel: Shell,
+    ui: &mut Ui<'_>,
+    routes: forward::Routes,
+) -> Result<String> {
     let (mut reader, writer) = channel.split();
     let events = ui.events;
     let receive = async {
@@ -494,10 +523,11 @@ async fn interactive(session: &Session, channel: Shell, ui: &mut Ui<'_>) -> Resu
     };
     // Separate future: waiting on filesystem I/O must not stall the PTY.
     let (files_tx, files_rx) = mpsc::channel(1);
-    let files = crate::sftp::serve(session, files_rx, events);
+    let mut images = crate::sftp::PendingImages::default();
+    let mut forwards = forward::Forwards::new(session.clone(), events.clone(), routes);
     let send = async {
         loop {
-            match ui.input.recv().await {
+            match forwards.next(&mut ui.input).await? {
                 Some(Input::Files(job)) => {
                     if files_tx.try_send(job).is_err() {
                         ui.emit(Event::Files(crate::files::Update::Failed(
@@ -527,7 +557,16 @@ async fn interactive(session: &Session, channel: Shell, ui: &mut Ui<'_>) -> Resu
             }
         }
     };
-    let end = tokio::select! { result=receive => result, result=send => result, _=files=>Err(CANCELLED.into()) };
+    let end = tokio::select! {
+        result=receive => result,
+        result=send => result,
+        _=events.closed() => Err(CANCELLED.into()),
+        _=crate::sftp::serve(session, files_rx, events, &mut images) => Err(CANCELLED.into()),
+    };
+    forwards.shutdown().await;
+    // Give temporary clipboard images a bounded cleanup window before
+    // dropping the last authenticated transport. No reconnect or shell.
+    images.cleanup(session, true).await;
     let _ = timeout(Duration::from_millis(300), writer.close()).await;
     end
 }
@@ -538,13 +577,22 @@ async fn connect(
     credentials: Login,
     ui: &mut Ui<'_>,
 ) -> Result<String> {
-    ui.emit(Event::Status("正在建立 SSH 连接".into())).await?;
-    let (mut session, verified) = dial(&profile, pinned, ui).await?;
-    login(profile, &mut session, ui, credentials, verified).await?;
-    ui.emit(Event::Status("正在启动终端".into())).await?;
-    let channel = open_terminal(&session, ui).await?;
-    ui.emit(Event::Connected).await?;
-    let end = interactive(&session, channel, ui).await;
+    let events = ui.events;
+    let routes = forward::Routes::default();
+    let (session, channel) = tokio::select! {
+        _ = events.closed() => return Err(CANCELLED.into()),
+        result = async {
+            ui.emit(Event::Status("正在建立 SSH 连接".into())).await?;
+            let (mut session, verified) = dial(routes.clone(), &profile, pinned, ui).await?;
+            login(profile, &mut session, ui, credentials, verified).await?;
+            ui.emit(Event::Status("正在启动终端".into())).await?;
+            let channel = open_terminal(&session, ui).await?;
+            ui.emit(Event::Connected).await?;
+            Ok::<_, String>((session, channel))
+        } => result?,
+    };
+    let session = Arc::new(session);
+    let end = interactive(&session, channel, ui, routes).await;
     let _ = timeout(
         Duration::from_millis(500),
         session.disconnect(Disconnect::ByApplication, "", ""),

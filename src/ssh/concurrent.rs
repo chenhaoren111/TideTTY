@@ -1,19 +1,109 @@
-//! Real russh handshakes over in-memory streams. The peers only echo
-//! tagged bytes. They never open sockets, read key files or start shells.
+//! In-memory russh peers echo PTY bytes and serve synthetic directory listings.
+//! Only port-forwarding tests open sockets, exclusively on IPv4 loopback.
 use super::*;
-use crate::vault;
+use crate::{
+    files::{Browser, Operation, Update},
+    vault,
+};
 use russh::{ChannelId, Pty, keys::ssh_key::private::Ed25519Keypair, server};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 type Handled<T = ()> = std::result::Result<T, russh::Error>;
 
-struct Echo(&'static str, Option<ChannelId>);
+#[derive(Default)]
+struct SftpCounts {
+    opened: AtomicUsize,
+    denied: AtomicUsize,
+    reads: AtomicUsize,
+}
+
+#[path = "forward/live_test.rs"]
+mod forwarding;
+
+type Endpoint = Arc<std::sync::Mutex<Option<(u32, server::Handle)>>>;
+
+struct Echo {
+    remote: Endpoint,
+    pty: Option<ChannelId>,
+    name: &'static str,
+    counts: Arc<SftpCounts>,
+    sftp: Option<ChannelId>,
+    pending: Vec<u8>,
+    pages: u8,
+}
+
+impl Echo {
+    // SSH data chunks can split a single SFTP request or contain a whole batch.
+    fn file_data(
+        &mut self,
+        bytes: &[u8],
+        channel: ChannelId,
+        session: &mut server::Session,
+    ) -> Handled {
+        self.pending.extend_from_slice(bytes);
+        while self.pending.len() >= 4 {
+            let n = u32::from_be_bytes(self.pending[..4].try_into().unwrap()) as usize;
+            if self.pending.len() < n + 4 {
+                break;
+            }
+            let packet = &self.pending[4..4 + n];
+            let id = &packet[1..5];
+            let status = |code| [&[101][..], id, &[0, 0, 0, code], &[0; 8]].concat();
+            let name = |s: &[u8]| {
+                [
+                    &[104][..],
+                    id,
+                    &1u32.to_be_bytes(),
+                    &(s.len() as u32).to_be_bytes(),
+                    s,
+                    &[0; 8],
+                ]
+                .concat()
+            };
+            if packet[0] == 12 {
+                self.counts.reads.fetch_add(1, Relaxed);
+            }
+            let body = match packet[0] {
+                1 => vec![2, 0, 0, 0, 3],
+                16 => name(if &packet[9..] == b"." {
+                    b"/home"
+                } else {
+                    &packet[9..]
+                }),
+                11 if &packet[9..] == b"/offline" => return session.close(channel),
+                11 if &packet[9..] == b"/denied" => {
+                    self.counts.denied.fetch_add(1, Relaxed);
+                    status(3)
+                }
+                11 => {
+                    self.pages = if &packet[9..] == b"/many" { 7 } else { 0 };
+                    [&[102][..], id, &[0, 0, 0, 1, 9]].concat()
+                }
+                12 if self.name == "serial" && self.counts.opened.load(Relaxed) == 1 => status(8),
+                12 if self.pages > 0 => {
+                    self.pages -= 1;
+                    name(&[b'a' + self.pages])
+                }
+                12 => status(1),
+                4 => status(0),
+                op => panic!("unexpected SFTP operation {op}"),
+            };
+            self.pending.drain(..4 + n);
+            session.data(
+                channel,
+                [(body.len() as u32).to_be_bytes().as_slice(), &body].concat(),
+            )?;
+        }
+        Ok(())
+    }
+}
 
 impl server::Handler for Echo {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Handled<server::Auth> {
         Ok(
-            if user == self.0 && password == format!("fixture-{}", self.0) {
+            if user == self.name && password == format!("fixture-{}", self.name) {
                 server::Auth::Accept
             } else {
                 server::Auth::reject()
@@ -23,12 +113,63 @@ impl server::Handler for Echo {
 
     async fn channel_open_session(
         &mut self,
-        _: Channel<server::Msg>,
+        channel: Channel<server::Msg>,
         reply: server::ChannelOpenHandle,
         _: &mut server::Session,
     ) -> Handled {
+        if self.name == "ports" {
+            self.pty = Some(channel.id());
+        }
         reply.accept().await;
         Ok(())
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<server::Msg>,
+        host: &str,
+        port: u32,
+        origin: &str,
+        _: u32,
+        reply: server::ChannelOpenHandle,
+        _: &mut server::Session,
+    ) -> Handled {
+        if self.name == "ports" && host == "echo.example" && port == 9009 && origin == "127.0.0.1" {
+            reply.accept().await;
+            tokio::spawn(async move {
+                let (mut reader, mut writer) = tokio::io::split(channel.into_stream());
+                let _ = tokio::io::copy(&mut reader, &mut writer).await;
+            });
+        }
+        Ok(())
+    }
+
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        session: &mut server::Session,
+    ) -> Handled<bool> {
+        if self.name == "ports" && address == "127.0.0.1" && *port == 9900 {
+            *self.remote.lock().unwrap() = Some((*port, session.handle()));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn cancel_tcpip_forward(
+        &mut self,
+        address: &str,
+        port: u32,
+        _: &mut server::Session,
+    ) -> Handled<bool> {
+        Ok(address == "127.0.0.1"
+            && self
+                .remote
+                .lock()
+                .unwrap()
+                .take_if(|r| r.0 == port)
+                .is_some())
     }
 
     async fn pty_request(
@@ -61,8 +202,10 @@ impl server::Handler for Echo {
         session: &mut server::Session,
     ) -> Handled {
         assert_eq!(name, "sftp");
-        if self.0 == "files" {
-            self.1 = Some(channel);
+        if matches!(self.name, "files" | "serial") {
+            self.counts.opened.fetch_add(1, Relaxed);
+            self.sftp = Some(channel);
+            self.pending.clear();
             session.channel_success(channel)
         } else {
             session.channel_failure(channel)
@@ -75,36 +218,23 @@ impl server::Handler for Echo {
         bytes: &[u8],
         session: &mut server::Session,
     ) -> Handled {
-        if self.1 == Some(channel) {
-            // Empty fixture home directory over a separate, real russh channel.
-            let id = &bytes[5..9];
-            let body = match bytes[4] {
-                1 => vec![2, 0, 0, 0, 3],
-                16 => [&[104][..], id, &[0, 0, 0, 1, 0, 0, 0, 5], b"/home", &[0; 8]].concat(),
-                11 => [&[102][..], id, &[0, 0, 0, 1, 9]].concat(),
-                12 | 4 => [
-                    &[101][..],
-                    id,
-                    &[0, 0, 0, u8::from(bytes[4] == 12)],
-                    &[0; 8],
-                ]
-                .concat(),
-                op => panic!("unexpected SFTP operation {op}"),
-            };
-            return session.data(
-                channel,
-                [
-                    (body.len() as u32).to_be_bytes().as_slice(),
-                    body.as_slice(),
-                ]
-                .concat(),
-            );
+        if self.name == "ports" && self.pty != Some(channel) {
+            return Ok(());
         }
-        session.data(channel, [self.0.as_bytes(), b":", bytes].concat())
+        if self.sftp == Some(channel) {
+            return self.file_data(bytes, channel, session);
+        }
+        // The echo of this marker orders the channel close before the next list.
+        if bytes == b"expire-sftp" {
+            session.close(self.sftp.take().unwrap())?;
+        }
+        session.data(channel, [self.name.as_bytes(), b":", bytes].concat())
     }
 }
 
 struct Peer {
+    remote: Endpoint,
+    counts: Arc<SftpCounts>,
     tx: mpsc::Sender<Input>,
     rx: mpsc::Receiver<Event>,
     fingerprint: String,
@@ -151,6 +281,17 @@ impl Peer {
         config.auth_rejection_time = Duration::from_millis(1);
         let (events, rx) = mpsc::channel(8);
         let (tx, input) = mpsc::channel(8);
+        let counts = Arc::new(SftpCounts::default());
+        let remote = Endpoint::default();
+        let echo = Echo {
+            remote: remote.clone(),
+            pty: None,
+            name,
+            counts: counts.clone(),
+            sftp: None,
+            pending: Vec::new(),
+            pages: 0,
+        };
         let task = tokio::spawn(async move {
             let mut ui = Ui {
                 input,
@@ -159,11 +300,19 @@ impl Peer {
             };
             let (host_io, client_io) = tokio::io::duplex(65536);
             let (query, challenge) = oneshot::channel();
+            let routes = forward::Routes::default();
             // Only replace the TCP dial. Keep TideTTY's actual trust,
             // password, PTY, shell acknowledgement and byte paths.
             let (host, connection, trust) = tokio::join!(
-                server::run_stream(Arc::new(config), host_io, Echo(name, None)),
-                client::connect_stream(Arc::default(), client_io, Verifier(Some(query))),
+                server::run_stream(Arc::new(config), host_io, echo),
+                client::connect_stream(
+                    Arc::default(),
+                    client_io,
+                    Verifier {
+                        challenge: Some(query),
+                        routes: routes.clone()
+                    }
+                ),
                 async {
                     ui.approve(pinned.as_deref(), challenge.await.unwrap())
                         .await
@@ -175,11 +324,14 @@ impl Peer {
             login(profile(name), &mut session, &mut ui, credentials, verified).await?;
             let channel = open_terminal(&session, &mut ui).await?;
             ui.emit(Event::Connected).await?;
-            let result = interactive(&session, channel, &mut ui).await;
+            let session = Arc::new(session);
+            let result = interactive(&session, channel, &mut ui, routes).await;
             let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
             result
         });
         Self {
+            remote,
+            counts,
             tx,
             rx,
             fingerprint,
@@ -229,6 +381,29 @@ impl Peer {
 
     async fn send(&self, input: Input) {
         assert!(self.tx.send(input).await.is_ok());
+    }
+
+    async fn list(&mut self, path: &str) -> Update {
+        let job = Browser::default().start(Operation::List(path.into()));
+        self.send(Input::Files(Box::new(job))).await;
+        let Event::Files(result) = self.next_event().await else {
+            panic!("expected a directory response without authentication or PTY traffic");
+        };
+        result
+    }
+
+    async fn expect_directory(&mut self, target: &str, entries: &[&str]) {
+        match self.list(target).await {
+            Update::Directory {
+                path,
+                entries: actual,
+            } => {
+                assert_eq!(path, if target == "." { "/home" } else { target });
+                let names: Vec<_> = actual.iter().map(|e| e.name.as_str()).collect();
+                assert_eq!(names, entries);
+            }
+            other => panic!("expected directory {target}, got {other:?}"),
+        }
     }
 
     async fn expect_data(&mut self, expected: &[u8]) {
@@ -464,7 +639,6 @@ async fn persistent_trust_alone_never_opts_in_to_password_storage() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn sftp_reuses_login_and_keeps_terminal_isolated_even_when_refused() {
-    use crate::files::{Browser, Operation, Update};
     timeout(Duration::from_secs(5), async {
         for name in ["files", "no-files"] {
             let mut peer = Peer::start(name, 17, true);
@@ -501,4 +675,56 @@ async fn sftp_reuses_login_and_keeps_terminal_isolated_even_when_refused() {
     })
     .await
     .expect("SFTP blocked the PTY");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn navigation_reuses_subsystem_and_recovers_only_dropped_channels() {
+    timeout(Duration::from_secs(5), async {
+        let mut peer = Peer::start("files", 18, true);
+        peer.check_identity().await;
+        peer.approve_and_login(None).await;
+        peer.expect_directory(".", &[]).await;
+        peer.expect_directory("/many", &["a", "b", "c", "d", "e", "f", "g"])
+            .await;
+        assert_eq!(peer.counts.opened.load(Relaxed), 1);
+
+        let refused = peer.list("/denied").await;
+        assert!(matches!(refused, Update::Failed(msg) if msg.contains("权限")));
+        assert_eq!(peer.counts.denied.load(Relaxed), 1);
+        peer.expect_directory("/next", &[]).await;
+        assert_eq!(peer.counts.opened.load(Relaxed), 1);
+
+        peer.send(Input::Data(b"expire-sftp".to_vec())).await;
+        peer.expect_data(b"files:expire-sftp").await;
+        peer.expect_directory(".", &[]).await;
+        peer.expect_directory("/next", &[]).await;
+        assert_eq!(peer.counts.opened.load(Relaxed), 2);
+
+        // If the replacement also disconnects, stop after the single retry.
+        assert!(matches!(peer.list("/offline").await, Update::Failed(_)));
+        assert_eq!(peer.counts.opened.load(Relaxed), 3);
+        peer.send(Input::Data(b"typing".to_vec())).await;
+        peer.expect_data(b"files:typing").await;
+        peer.close().await;
+    })
+    .await
+    .expect("SFTP recovery blocked the PTY");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rejected_readdir_batch_retries_once_and_keeps_serial_mode() {
+    timeout(Duration::from_secs(5), async {
+        let mut peer = Peer::start("serial", 19, true);
+        peer.check_identity().await;
+        peer.approve_and_login(None).await;
+        peer.expect_directory(".", &[]).await;
+        assert_eq!(peer.counts.opened.load(Relaxed), 2);
+        let reads = peer.counts.reads.load(Relaxed);
+        peer.expect_directory("/empty", &[]).await;
+        assert_eq!(peer.counts.reads.load(Relaxed) - reads, 1);
+        assert_eq!(peer.counts.opened.load(Relaxed), 2);
+        peer.close().await;
+    })
+    .await
+    .expect("serial listing fallback stalled");
 }

@@ -3,6 +3,9 @@
 //! belong to the terminal, even when they happen to match a UI color.
 use crate::settings::Theme;
 
+/// Double-click boundaries shared by the demo and live sessions. Keep paths intact.
+pub const SELECTION_DELIMITERS: &str = ",│`|:\"' ()[]{}<>\t=;，。：；、（）【】";
+
 pub fn color(theme: Theme, rgb: u32) -> u32 {
     if theme == Theme::Tide {
         return rgb;
@@ -32,7 +35,6 @@ pub fn color(theme: Theme, rgb: u32) -> u32 {
         0x8a9ab2 => (0xa3a1ac, 0x56697c),
         0x6de0c0 => (0xbba4f9, 0x08766d),
         0x102927 => (0x241937, 0xffffff),
-        0x296658 => (0x392b58, 0xe4f8f4),
         0x8db7ff => (0x9ec6ff, 0x275daa),
         0xefc17e => (0xe9bf86, 0x925607),
         0xc2a5ff => (0xf1a9cc, 0x7649ab),

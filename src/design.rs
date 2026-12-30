@@ -8,6 +8,9 @@ use crate::{
 };
 #[path = "file_panel.rs"]
 mod file_panel;
+#[path = "forward_view.rs"]
+mod forward_view;
+pub use forward_view::{ForwardAction, ForwardList, ForwardRow, ForwardStatus};
 #[path = "preferences_ui.rs"]
 mod preferences_ui;
 pub use file_panel::file_panel;
@@ -32,14 +35,17 @@ const PAD_X: f32 = 15.;
 const STRIP_HEIGHT: f32 = 40.;
 pub const HEAD: f32 = GAP * 2. + STRIP_HEIGHT;
 pub const FOOT: f32 = GAP + 32.;
-pub const HINTS: [&str; 7] = [
+pub const HINTS: [&str; 10] = [
     "主机名或 IP 地址",
     "22",
     "登录用户名",
     "例如 ~/.ssh/id_ed25519",
     "输入密码或口令",
     "可选，例如 实验室集群",
-    "输入远程目录，如 /work 或 ~/data",
+    "输入远程目录、图片或 PDF 路径",
+    "例如 8888",
+    "目标主机或 IP",
+    "例如 8888",
 ];
 const SHELL: &str = "M5 6l6 6-6 6M13 18h7";
 const PLUS: &str = "M12 5v14M5 12h14";
@@ -53,13 +59,14 @@ const REWIND: &str = "M4 4v6h6M4.5 9a8.5 8.5 0 1 1 .6 7";
 const COPY: &str =
     "M10 9h9q2 0 2 2v8q0 2-2 2h-9q-2 0-2-2v-8q0-2 2-2ZM15 5q0-2-2-2H5q-2 0-2 2v9q0 2 2 2";
 pub const LOGO: &str = "M2 10c3 0 4-6 7-6s4 6 7 6 4-4 6-4M2 18c3 0 4-6 7-6s4 6 7 6 4-4 6-4";
-const MOTION: &str = "M2 12h5l3-8 4 16 3-8h5";
+const FORWARD: &str = "M3 7h17m-4-4 4 4-4 4M21 17H4m4-4-4 4 4 4";
 const SERVER: &str = "M4 4h16v6H4zM4 14h16v6H4zM8 7h.1M8 17h.1";
 const SHIELD: &str = "M12 2L4 5v6c0 5 4 9 8 11 4-2 8-6 8-11V5zM8 12l3 3 5-6";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    Forward(ForwardAction),
     Files(crate::files::FileAction),
-    Drag,
+    TitleBar,
     Drawer,
     New,
     NewWindow,
@@ -97,6 +104,8 @@ pub enum Action {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
+    Preview,
+    Forwards,
     FilePath,
     New,
     Hosts,
@@ -113,7 +122,7 @@ pub enum Panel {
     End,
     Error,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -159,8 +168,16 @@ pub struct Node {
     pub shape: Shape,
     pub opacity: f32,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabGlow {
+    pub id: u64,
+    pub bounds: Rect,
+    pub accent: u32,
+}
+
 #[derive(Default)]
 pub struct Scene {
+    pub glows: Vec<TabGlow>,
     theme: Theme,
     pub nodes: Vec<Node>,
     pub hits: Vec<(Rect, Action)>,
@@ -341,7 +358,7 @@ impl Layout {
     fn sidebar(self) -> Rect {
         rect(self.side - SIDEBAR, HEAD, SIDEBAR, self.h - HEAD - GAP)
     }
-    fn strip(self) -> Rect {
+    pub fn strip(self) -> Rect {
         // When collapsed, leave the macOS traffic lights an independent drag area.
         let x = self.side + (TRAVEL - self.side) * 0.37 + GAP;
         rect(x, GAP, self.w - GAP - x, STRIP_HEIGHT)
@@ -406,6 +423,7 @@ pub struct TabInfo {
     pub title: String,
     pub state: TabState,
     pub ordinal: usize,
+    pub busy: bool,
 }
 impl TabInfo {
     pub fn new(id: u64, title: String, state: TabState) -> Self {
@@ -414,6 +432,7 @@ impl TabInfo {
             title,
             state,
             ordinal: 0,
+            busy: false,
         }
     }
 }
@@ -439,17 +458,20 @@ pub fn number_tabs(tabs: &mut [TabInfo]) {
     }
 }
 pub struct Chrome<'a> {
+    /// Only the standalone SVG exporter samples the moving glint in software.
+    /// A window hands the path to its compositor once.
+    pub preview_phase: Option<f32>,
+    pub forwards: usize,
     pub tabs: &'a [TabInfo],
     pub active_tab: u64,
     pub recent: &'a [Recent],
     pub remote: Option<&'a Profile>,
-    pub motion: bool,
     pub notice: &'a str,
 }
 
 // Reserve a full pair of character cells for fallback glyphs, including the ellipsis.
 // Keep the host suffix visible when multiple machines share a long login prefix.
-fn tab_caption(title: &str, cells: usize) -> String {
+pub fn tab_caption(title: &str, cells: usize) -> String {
     let cost = |c: char| if c.is_ascii() { 1usize } else { 2 };
     if title.chars().map(cost).sum::<usize>() <= cells {
         return title.to_owned();
@@ -490,31 +512,94 @@ fn tab_label(title: &str, ordinal: usize, cells: usize) -> String {
     label
 }
 
-fn tab_bar(s: &mut Scene, mut x: f32, right: f32, m: &Chrome<'_>) {
-    const MIN_STEP: f32 = 117.;
+pub const TAB_RADIUS: f32 = 7.;
+const TAB_GAP: f32 = 5.;
+const TAB_RIGHT: f32 = 38.; // Status, close button and their padding.
+
+fn tab_mix(from: u32, to: u32, amount: f32) -> u32 {
+    let channel = |n: u32| {
+        let a = ((from >> n) & 255) as f32;
+        let b = ((to >> n) & 255) as f32;
+        ((a + (b - a) * amount).round() as u32) << n
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+// Move a short highlight at constant speed along the rounded border. Emit only
+// the lit portion as simple quads, independent of the title and window width.
+fn tab_glint(s: &mut Scene, r: Rect, phase: f32, border: u32, accent: u32) {
+    use std::f32::consts::FRAC_PI_2;
+    let radius = TAB_RADIUS - 0.75;
+    let arc = radius * FRAC_PI_2;
+    let run = r.w - 2. * TAB_RADIUS;
+    let side = r.h - 2. * TAB_RADIUS;
+    let half = run + 2. * arc + side;
+    let point = |d: f32| {
+        // Top and right edges, then reflect through the centre for the return.
+        let t = d.rem_euclid(2. * half);
+        let a = t % half;
+        let (x, y) = if a <= run {
+            (TAB_RADIUS + a, 0.75)
+        } else if a < run + arc {
+            let (sin, cos) = ((a - run) / radius).sin_cos();
+            (r.w - TAB_RADIUS + radius * sin, TAB_RADIUS - radius * cos)
+        } else if a <= run + arc + side {
+            (r.w - 0.75, TAB_RADIUS + a - run - arc)
+        } else {
+            let (sin, cos) = ((half - a) / radius).sin_cos();
+            (
+                r.w - TAB_RADIUS + radius * sin,
+                r.h - TAB_RADIUS + radius * cos,
+            )
+        };
+        if t < half {
+            (r.x + x, r.y + y)
+        } else {
+            (r.x + r.w - x, r.y + r.h - y)
+        }
+    };
+    let centre = phase * 2. * half;
+    let mut start = point(centre - 22.);
+    for i in 1..=16 {
+        let end = point(centre - 22. + 2. * i as f32);
+        let weight = if i <= 11 {
+            i as f32 / 11.
+        } else {
+            (17 - i) as f32 / 6.
+        };
+        let segment = rect(
+            start.0.min(end.0) - 0.75,
+            start.1.min(end.1) - 0.75,
+            (start.0 - end.0).abs() + 1.5,
+            (start.1 - end.1).abs() + 1.5,
+        );
+        s.raw_block(segment, 0.75, tab_mix(border, accent, weight));
+        start = end;
+    }
+}
+
+fn tab_bar(s: &mut Scene, mut x: f32, right: f32, m: &Chrome<'_>, motion: bool) {
+    const MIN_STEP: f32 = 112.;
+    const MAX_STEP: f32 = 192.;
     const ARROW: f32 = 30.;
     let tabs = m.tabs;
     if tabs.is_empty() {
-        // Standalone previews can render the original single title without a session.
-        let title = m.remote.map(|p| short(&p.address(), 25));
-        let w = if title.is_none() { 149. } else { 262. };
-        s.block(rect(x, 12., w, 32.), 10., 0x242d3d);
-        s.icon(x + 13., 19., 18., SHELL, MINT);
-        s.ui(
-            x + 39.,
-            17.,
-            title.as_deref().unwrap_or("体验终端"),
-            14.,
+        // Standalone previews can render a title without a live tab entity.
+        let title = m
+            .remote
+            .map_or_else(|| "主页".into(), |p| tab_caption(&p.host, 15));
+        let w = (60. + 8. * width(&title) as f32).max(96.);
+        s.surface(rect(x, 13., w, 30.), TAB_RADIUS, 0x242d3d);
+        s.icon(x + 10., 19., 18., SHELL, MINT);
+        s.text(
+            rect(x + 35., 17., w - 43., 22.),
+            title,
+            13.,
             BRIGHT,
             true,
+            true,
         );
-        s.dot(
-            x + w - 21.,
-            25.,
-            6.,
-            if title.is_none() { AMBER } else { MINT },
-        );
-        x += w + 5.;
+        x += w + TAB_GAP;
     } else {
         let active = tabs.iter().position(|t| t.id == m.active_tab).unwrap_or(0);
         // Always reserve space for + and both navigation arrows during overflow.
@@ -525,7 +610,7 @@ fn tab_bar(s: &mut Scene, mut x: f32, right: f32, m: &Chrome<'_>) {
         let count = tabs.len().min(((space / MIN_STEP) as usize).max(1));
         let first = active.saturating_sub(count / 2).min(tabs.len() - count);
         let last = first + count;
-        let step = (space / count as f32).floor().min(264.);
+        let limit = (space / count as f32).floor().min(MAX_STEP);
         let arrow = |s: &mut Scene, x, path, target: Option<&TabInfo>| {
             s.icon(
                 x + 7.,
@@ -542,16 +627,108 @@ fn tab_bar(s: &mut Scene, mut x: f32, right: f32, m: &Chrome<'_>) {
             arrow(s, x, "M15 6l-6 6 6 6", tabs[..first].last());
             x += ARROW;
         }
-        let w = step - 5.;
-        let cells = ((w - 50.) / 8.) as usize;
-        let visible = &tabs[first..last];
-        for (i, tab) in visible.iter().enumerate() {
-            let selected = first + i == active;
-            if selected {
-                s.block(rect(x, 12., w, 32.), 10., 0x242d3d);
-            } else if i > 0 && first + i - 1 != active {
-                s.block(rect(x - 3., 18., 1., 20.), 0., RULE);
+        for (i, tab) in tabs[first..last].iter().enumerate() {
+            let index = first + i + 1;
+            let selected = index == active + 1;
+            let number = tabs.len() > 1;
+            let digits = (index.ilog10() + 1) as f32;
+            let suffix = if tab.ordinal == 0 {
+                0
+            } else {
+                tab.ordinal.ilog10() as usize + 3
+            };
+            let cells = tab
+                .title
+                .chars()
+                .take(24)
+                .map(|c| if c.is_ascii() { 1 } else { 2 })
+                .sum::<usize>()
+                + suffix;
+            // Under pressure sacrifice decoration before truncating a short host.
+            let prefix = if number { 32. + 7. * digits } else { 30. };
+            let ideal = prefix + cells as f32 * 8. + TAB_RIGHT + TAB_GAP;
+            let step = ideal.max(MIN_STEP).min(limit);
+            let w = step - TAB_GAP;
+            let icon = !number || limit >= 136. || ideal <= limit;
+            let mut left = if icon { prefix } else { prefix - 20. };
+            let show_number = number && w - left - TAB_RIGHT >= (suffix + 2) as f32 * 8.;
+            if number && !show_number {
+                left = if icon { 30. } else { 8. };
             }
+            let label_width = w - left - TAB_RIGHT;
+            let r = rect(x, 13., w, 30.);
+            let busy = tab.busy && tab.state == TabState::Live;
+            let accent = color(s.theme, MINT);
+            let edge = color(s.theme, if selected { 0x647289 } else { 0x394457 });
+            let border = if busy {
+                tab_mix(edge, accent, if motion { 0.30 } else { 1. })
+            } else {
+                edge
+            };
+            let fill = color(s.theme, if selected { 0x2b3547 } else { 0x1b2230 });
+            s.raw(
+                r,
+                Shape::Surface {
+                    radius: TAB_RADIUS,
+                    fill,
+                    border,
+                },
+            );
+            if busy && motion {
+                if let Some(phase) = m.preview_phase {
+                    tab_glint(s, r, phase, border, accent);
+                } else {
+                    s.glows.push(TabGlow {
+                        id: tab.id,
+                        bounds: r,
+                        accent,
+                    });
+                }
+            }
+            if icon {
+                let symbol = if tab.state == TabState::Demo {
+                    SHELL
+                } else {
+                    SERVER
+                };
+                s.icon(x + 8., 20., 16., symbol, if selected { FG } else { QUIET });
+            }
+            if show_number {
+                let offset = if icon { 28. } else { 8. };
+                s.text(
+                    rect(x + offset, 17., 7. * digits, 22.),
+                    index.to_string(),
+                    11.,
+                    QUIET,
+                    true,
+                    false,
+                );
+            }
+            let base = color(
+                s.theme,
+                if selected {
+                    BRIGHT
+                } else if tab.state == TabState::Live {
+                    BLUE
+                } else {
+                    FG
+                },
+            );
+            let tint = if busy && motion {
+                tab_mix(base, accent, 0.35)
+            } else if busy {
+                accent
+            } else {
+                base
+            };
+            s.text(
+                rect(x + left, 17., label_width, 22.),
+                tab_label(&tab.title, tab.ordinal, (label_width / 8.) as usize),
+                13.,
+                tint,
+                true,
+                selected,
+            );
             let dot = match tab.state {
                 TabState::Demo | TabState::Waiting => AMBER,
                 TabState::Draft => DIM,
@@ -559,24 +736,16 @@ fn tab_bar(s: &mut Scene, mut x: f32, right: f32, m: &Chrome<'_>) {
                 TabState::Live => MINT,
                 TabState::Failed => RED,
             };
-            s.dot(x + 10., 25., 6., dot);
-            s.text(
-                rect(x + 22., 17., w - 50., 22.),
-                tab_label(&tab.title, tab.ordinal, cells),
-                13.,
-                if selected { BRIGHT } else { QUIET },
-                true,
-                selected,
-            );
+            s.dot(x + w - 34., 25., 6., dot);
             s.icon(
-                x + w - 22.,
+                x + w - 21.,
                 20.,
                 16.,
                 CLOSE,
                 if selected { QUIET } else { DIM },
             );
-            s.hit(rect(x, 12., w - 27., 32.), Action::SelectTab(tab.id));
-            s.hit(rect(x + w - 27., 12., 27., 32.), Action::CloseTab(tab.id));
+            s.hit(rect(x, 12., w - 26., 32.), Action::SelectTab(tab.id));
+            s.hit(rect(x + w - 26., 12., 26., 32.), Action::CloseTab(tab.id));
             x += step;
         }
         if overflow {
@@ -597,7 +766,7 @@ pub fn frame(l: Layout, m: Chrome<'_>) -> Scene {
     let strip = l.strip();
     let t = strip.x - GAP;
     s.block(rect(0., 0., w, h), 0., CANVAS);
-    s.hit(rect(0., 0., w, HEAD), Action::Drag);
+    s.hit(rect(0., 0., w, HEAD), Action::TitleBar);
     if side > 0. {
         sidebar(&mut s, l, &m);
     }
@@ -682,43 +851,45 @@ fn sidebar(s: &mut Scene, l: Layout, m: &Chrome<'_>) {
     let panel = l.sidebar();
     let x = panel.x - GAP * 0.5;
     let h = l.h;
-    let active = m.remote.is_none();
     s.surface(panel, RADIUS, SIDE);
     s.icon(x + 21., 69., 31., LOGO, MINT);
     s.ui(x + 63., 74., "TideTTY", 23., BRIGHT, true);
-    s.block(rect(x + 16., 120., 211., 38.), 11., MINT);
-    s.icon(x + 28., 129., 20., PLUS, INK);
-    s.ui(x + 55., 128., "新建连接", 14., INK, true);
-    s.ui(x + 188., 128., "⌘N", 12., 0x296658, true);
-    s.hit(rect(x + 16., 120., 211., 38.), Action::New);
-    s.ui(x + 24., 185., "工作区", 12., DIM, true);
-    if active {
-        s.block(rect(x + 14., 215., 214., 38.), 10., 0x223b40)
+    let hosts_y = 147.;
+    let forward_y = hosts_y + 42.;
+    let recent_y = forward_y + 54.;
+    let footer_y = h - 111.;
+    s.ui(x + 24., hosts_y - 30., "工作区", 12., DIM, true);
+    s.icon(x + 26., hosts_y + 10., 19., SERVER, QUIET);
+    s.ui(x + 55., hosts_y + 8., "主机", 14., FG, true);
+    s.ui(x + 188., hosts_y + 8., "⌘K", 12., DIM, false);
+    s.hit(rect(x + 14., hosts_y, 214., 38.), Action::Hosts);
+    let tone = if m.forwards > 0 { MINT } else { QUIET };
+    s.icon(x + 25., forward_y + 9., 20., FORWARD, tone);
+    s.ui(x + 55., forward_y + 8., "端口转发", 14., FG, true);
+    if m.forwards > 0 {
+        s.dot(x + 184., forward_y + 16., 6., MINT);
+        s.ui(
+            x + 196.,
+            forward_y + 8.,
+            m.forwards.to_string(),
+            12.,
+            MINT,
+            true,
+        );
+    } else {
+        s.ui(x + 181., forward_y + 8., "⌘⇧P", 12., DIM, false);
     }
-    s.icon(x + 26., 224., 20., SHELL, if active { MINT } else { QUIET });
-    s.ui(
-        x + 55.,
-        223.,
-        "体验终端",
-        14.,
-        if active { MINT } else { FG },
-        true,
+    s.hit(
+        rect(x + 14., forward_y, 214., 38.),
+        Action::Forward(ForwardAction::Open),
     );
-    if active {
-        s.dot(x + 204., 231., 6., MINT)
-    }
-    s.hit(rect(x + 14., 215., 214., 38.), Action::Demo);
-    s.icon(x + 26., 267., 19., SERVER, QUIET);
-    s.ui(x + 55., 265., "主机", 14., FG, true);
-    s.ui(x + 188., 265., "⌘K", 12., DIM, false);
-    s.hit(rect(x + 14., 257., 214., 38.), Action::Hosts);
     if l.settings.show_recent {
-        s.block(rect(x + 22., 311., 198., 1.), 0., RULE);
-        s.ui(x + 24., 326., "最近连接", 12., DIM, true);
+        s.block(rect(x + 22., recent_y, 198., 1.), 0., RULE);
+        s.ui(x + 24., recent_y + 15., "最近连接", 12., DIM, true);
         if m.recent.is_empty() {
             s.ui(
                 x + 24.,
-                360.,
+                recent_y + 49.,
                 "成功连接后，主机会显示在这里",
                 12.,
                 DIM,
@@ -726,8 +897,8 @@ fn sidebar(s: &mut Scene, l: Layout, m: &Chrome<'_>) {
             );
         }
         for (i, p) in m.recent.iter().enumerate() {
-            let y = 354. + i as f32 * 36.;
-            if y + 34. > h - 153. {
+            let y = recent_y + 43. + i as f32 * 36.;
+            if y + 34. > footer_y - 3. {
                 break;
             }
             let c = if Some(&p.profile) == m.remote {
@@ -749,24 +920,7 @@ fn sidebar(s: &mut Scene, l: Layout, m: &Chrome<'_>) {
             s.hit(rect(x + 196., y, 28., 34.), Action::Forget(i));
         }
     }
-    s.block(rect(x + 22., h - 150., 198., 1.), 0., RULE);
-    s.icon(x + 25., h - 127., 18., MOTION, QUIET);
-    s.ui(x + 55., h - 129., "界面动效", 13., FG, false);
-    s.block(
-        rect(x + 183., h - 127., 33., 19.),
-        9.5,
-        if m.motion { MINT } else { RULE },
-    );
-    s.dot(
-        x + if m.motion { 199. } else { 186. },
-        h - 124.,
-        13.,
-        if m.motion { INK } else { FG },
-    );
-    s.hit(
-        rect(x + 16., h - 137., 211., 38.),
-        Action::Change(Setting::Motion),
-    );
+    s.block(rect(x + 22., footer_y, 198., 1.), 0., RULE);
     s.icon(x + 25., h - 88., 18., KEYS, QUIET);
     s.ui(x + 55., h - 90., "快捷键", 13., FG, false);
     s.ui(x + 189., h - 90., "⌘/", 13., DIM, false);
@@ -830,14 +984,30 @@ fn seascape(s: &mut Scene, x: f32, y: f32) {
         );
     }
 }
-fn wrapped(line: &Line, cols: usize, out: &mut Vec<Line>) {
+#[path = "demo_selection.rs"]
+mod demo_selection;
+pub use demo_selection::DemoSelection;
+
+pub fn welcome_selected(s: &mut Scene, l: Layout, d: &Demo, selection: &DemoSelection) {
+    welcome(s, l, d);
+    selection.paint(s, l);
+}
+
+struct DemoRows {
+    // Retain each source line number so a visual wrap never becomes a copied newline.
+    lines: Vec<(usize, Line)>,
+    art_rows: usize,
+    start: usize,
+}
+
+fn wrapped(source: usize, line: &Line, cols: usize, out: &mut Vec<(usize, Line)>) {
     let mut n = 0;
     let mut row = Line(vec![]);
     for (color, text) in &line.0 {
         for c in text.chars() {
-            let dw = demo::width(&c.to_string());
-            if n + dw > cols {
-                out.push(row);
+            let dw = demo::width(c.encode_utf8(&mut [0; 4]));
+            if n > 0 && n + dw > cols {
+                out.push((source, row));
                 row = Line(vec![]);
                 n = 0
             }
@@ -848,21 +1018,23 @@ fn wrapped(line: &Line, cols: usize, out: &mut Vec<Line>) {
             n += dw;
         }
     }
-    out.push(row);
+    out.push((source, row));
 }
-pub fn welcome(s: &mut Scene, l: Layout, d: &Demo) {
-    let x = l.ox;
-    let y = l.oy;
+fn demo_rows(l: Layout, d: &Demo) -> DemoRows {
     let mut lines = vec![];
-    for line in d.buffer.iter().chain(std::iter::once(&d.prompt())) {
-        wrapped(line, l.cols as usize, &mut lines)
+    for (source, line) in d
+        .buffer
+        .iter()
+        .chain(std::iter::once(&d.prompt()))
+        .enumerate()
+    {
+        wrapped(source, line, l.cols as usize, &mut lines)
     }
     // A full prompt wraps its cursor to the next row, never into the gutter.
-    if lines
-        .last()
-        .is_some_and(|line| line.0.iter().map(|(_, t)| width(t)).sum::<usize>() == l.cols as usize)
-    {
-        lines.push(Line(Vec::new()));
+    if lines.last().is_some_and(|(_, line)| {
+        line.0.iter().map(|(_, t)| width(t)).sum::<usize>() == l.cols as usize
+    }) {
+        lines.push((d.buffer.len(), Line(Vec::new())));
     }
     let rows = l.rows as usize;
     // Keep the pixel artwork at a fixed size even with a small font.
@@ -875,6 +1047,21 @@ pub fn welcome(s: &mut Scene, l: Layout, d: &Demo) {
     let start = (art_rows + lines.len())
         .saturating_sub(rows)
         .saturating_sub(d.offset);
+    DemoRows {
+        lines,
+        art_rows,
+        start,
+    }
+}
+pub fn welcome(s: &mut Scene, l: Layout, d: &Demo) {
+    let x = l.ox;
+    let y = l.oy;
+    let rows = l.rows as usize;
+    let DemoRows {
+        lines,
+        art_rows,
+        start,
+    } = demo_rows(l, d);
     if art_rows > 0 && start == 0 {
         seascape(s, x + 4., y + 27.);
         let tx = x + 253.;
@@ -886,7 +1073,7 @@ pub fn welcome(s: &mut Scene, l: Layout, d: &Demo) {
             true,
             true,
         );
-        s.mono(tx + 102., y + 24., "v0.1.9", DIM);
+        s.mono(tx + 102., y + 24., "v0.1.21", DIM);
         s.mono(tx, y + 63., "guest@tide", FG);
         s.ui(
             tx,
@@ -904,7 +1091,7 @@ pub fn welcome(s: &mut Scene, l: Layout, d: &Demo) {
         }
     }
     let lead = art_rows.saturating_sub(start);
-    for (i, line) in lines
+    for (i, (_, line)) in lines
         .iter()
         .enumerate()
         .skip(start.saturating_sub(art_rows))
@@ -956,6 +1143,7 @@ impl FormKind {
 
 #[derive(Default)]
 pub struct Detail<'a> {
+    pub forwards: Option<&'a ForwardList>,
     pub form: FormKind,
     pub auth: Auth,
     pub hosts: &'a [SavedHost],
@@ -1018,12 +1206,22 @@ pub fn overlay(s: &mut Scene, l: Layout, d: Dialog<'_>) {
             SERVER,
         ),
         Hosts => ("主机", 490., SERVER),
+        Forwards => (
+            "端口转发",
+            if d.detail.forwards.is_some() {
+                502.
+            } else {
+                288.
+            },
+            FORWARD,
+        ),
         Remove(_) => ("删除主机？", 212., SERVER),
         Quit => ("退出 TideTTY？", 212., POWER),
         CloseWindow => ("关闭这个窗口？", 212., POWER),
         ForgetPassword => ("忘记已保存的密码？", 212., SHIELD),
         Settings => ("设置", 474., GEAR),
-        FilePath => ("前往远程目录", 202., file_panel::FOLDER),
+        Preview => unreachable!("drawn by the native document viewer"),
+        FilePath => ("打开远程路径", 202., file_panel::FOLDER),
         Help => ("快捷键", 504., KEYS),
         Verify => ("核对服务器指纹", 286., SHIELD),
         Connecting => ("正在连接", 195., SERVER),
@@ -1034,6 +1232,7 @@ pub fn overlay(s: &mut Scene, l: Layout, d: Dialog<'_>) {
     };
     let width = match d.panel {
         Hosts => 624.,
+        Forwards => 680.,
         Settings => 668.,
         _ => 510.,
     };
@@ -1103,7 +1302,7 @@ pub fn overlay(s: &mut Scene, l: Layout, d: Dialog<'_>) {
     s.hit(rect(x + width - 55., y + 17., 36., 36.), Action::Cancel);
     if !matches!(
         d.panel,
-        New | Help | FilePath | Hosts | Quit | CloseWindow | ForgetPassword | Remove(_)
+        New | Help | Forwards | FilePath | Hosts | Quit | CloseWindow | ForgetPassword | Remove(_)
     ) {
         s.text(
             rect(a, y + 66., 455., 21.),
@@ -1115,7 +1314,8 @@ pub fn overlay(s: &mut Scene, l: Layout, d: Dialog<'_>) {
         );
     }
     match d.panel {
-        Settings => unreachable!(),
+        Settings | Preview => unreachable!(),
+        Forwards => forward_view::draw(s, x, y, &d),
         FilePath => {
             s.add(rect(a, y + 68., 454., 36.), Shape::Field(6));
             if !d.message.is_empty() {
@@ -1506,20 +1706,22 @@ pub fn overlay(s: &mut Scene, l: Layout, d: Dialog<'_>) {
                 ("Ctrl Tab", "下一个标签页，按住 ⇧ 则向前切换"),
                 ("⌘ ⇧ N", "打开独立窗口"),
                 ("⌘ K", "主机列表"),
+                ("⌘ ⇧ P", "端口转发"),
                 ("⌘ ⇧ F", "打开或收起 SFTP 文件面板"),
+                ("⌘ 点击", "预览图片或 PDF，其他路径打开 SFTP"),
                 ("⌘ B", "显示或收起侧边栏"),
-                ("⌘ ⇧ C", "复制当前屏幕文本"),
-                ("⌘ V", "粘贴单行文本"),
+                ("⌘ C  /  ⌘ ⇧ C", "复制选区 / 复制当前屏幕"),
+                ("⌘ V", "粘贴文本或截图"),
                 ("⌘ W", "关闭当前标签页"),
                 ("⌘ /", "快捷键"),
                 ("⌘ ,", "设置"),
-                ("Tab   /   ⇧ Tab", "在输入框间切换"),
+                ("⌘ O", "打开远程路径或预览选中的文件"),
                 ("Esc", "关闭对话框或取消连接"),
             ]
             .into_iter()
             .enumerate()
             {
-                let dy = y + 62. + 25. * i as f32;
+                let dy = y + 59. + 22. * i as f32;
                 s.ui(a, dy, label, 14., FG, false);
                 s.ui(a + 304., dy, key, 14., MINT, true)
             }
@@ -1585,19 +1787,23 @@ mod tab_tests {
                 300.,
                 784.,
                 &Chrome {
+                    preview_phase: None,
+                    forwards: 0,
                     tabs: &tabs,
                     active_tab,
                     recent: &[],
                     remote: None,
-                    motion: false,
                     notice: "",
                 },
+                true,
             );
             scene
                 .nodes
                 .into_iter()
                 .filter_map(|n| match n.shape {
-                    Shape::Label { value, .. } => Some(value),
+                    Shape::Label {
+                        value, size: 13., ..
+                    } => Some(value),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -1631,18 +1837,19 @@ mod tab_tests {
                         let s = frame(
                             l,
                             Chrome {
+                                preview_phase: None,
+                                forwards: 0,
                                 tabs: &tabs[..count],
                                 active_tab: active.id,
                                 recent: &[],
                                 remote: Some(&host),
-                                motion: false,
                                 notice: "",
                             },
                         );
                         let mut right = l.side.max(80.);
                         let mut visible = Vec::new();
                         for &(r, action) in &s.hits {
-                            if r.y >= HEAD || action == Action::Drag {
+                            if r.y >= HEAD || action == Action::TitleBar {
                                 continue;
                             }
                             assert!(r.x >= right - 0.01 && r.x + r.w <= width, "{action:?}");
@@ -1689,17 +1896,22 @@ mod tab_tests {
             300.,
             784.,
             &Chrome {
+                preview_phase: None,
+                forwards: 0,
                 tabs: &tabs,
                 active_tab: 2,
                 recent: &[],
                 remote: None,
-                motion: true,
                 notice: "",
             },
+            true,
         );
         let mut titles = std::collections::HashSet::new();
         for n in &s.nodes {
-            if let Shape::Label { value, .. } = &n.shape {
+            if let Shape::Label {
+                value, size: 13., ..
+            } = &n.shape
+            {
                 assert!(value.contains('…'));
                 assert!(width(value) as f32 * 8. <= n.r.w);
                 assert!(titles.insert(value));
@@ -1708,6 +1920,122 @@ mod tab_tests {
         assert_eq!(titles.len(), 3);
         assert_eq!(tab_caption("开发机", 6), "开发机");
         assert!(tab_caption("username@worker-07", 10).ends_with("-07"));
+    }
+
+    #[test]
+    fn short_tabs_hug_their_titles_and_keep_independent_edges() {
+        let tabs = [
+            TabInfo::new(1, "lab".into(), TabState::Live),
+            TabInfo::new(2, "研发组".into(), TabState::Live),
+            TabInfo::new(3, "long-name-with-a-unique-ending".into(), TabState::Live),
+        ];
+        let mut s = Scene::default();
+        tab_bar(
+            &mut s,
+            300.,
+            966.,
+            &Chrome {
+                tabs: &tabs,
+                active_tab: 2,
+                recent: &[],
+                remote: None,
+                notice: "",
+                preview_phase: None,
+                forwards: 0,
+            },
+            true,
+        );
+        let cards = s
+            .nodes
+            .iter()
+            .filter_map(|n| {
+                if let Shape::Surface { fill, border, .. } = n.shape {
+                    Some((n.r, fill, border))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(cards.len(), 3);
+        assert!(cards[0].0.w < cards[1].0.w && cards[1].0.w < cards[2].0.w && cards[2].0.w < 200.);
+        assert!(
+            cards
+                .windows(2)
+                .all(|c| c[0].0.x + c[0].0.w + TAB_GAP <= c[1].0.x)
+        );
+        assert_ne!(cards[0].1, cards[1].1);
+        assert_ne!(cards[0].2, cards[1].2);
+        let numbers = s
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.shape {
+                Shape::Label {
+                    value, size: 11., ..
+                } => Some(value.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(numbers, ["1", "2", "3"]);
+    }
+
+    #[test]
+    fn codex_glint_moves_only_on_running_tabs_and_respects_motion() {
+        let mut tabs = [
+            TabInfo::new(1, "local".into(), TabState::Live),
+            TabInfo::new(2, "worker".into(), TabState::Live),
+        ];
+        tabs[0].busy = true;
+        for theme in Theme::ALL {
+            let draw = |phase, motion| {
+                let mut s = Scene {
+                    theme,
+                    ..Scene::default()
+                };
+                tab_bar(
+                    &mut s,
+                    300.,
+                    966.,
+                    &Chrome {
+                        tabs: &tabs,
+                        active_tab: 2,
+                        recent: &[],
+                        remote: None,
+                        notice: "",
+                        preview_phase: Some(phase),
+                        forwards: 0,
+                    },
+                    motion,
+                );
+                let mut trail = Vec::new();
+                let mut titles = Vec::new();
+                for n in &s.nodes {
+                    match n.shape {
+                        Shape::Block { .. } if n.r.h < 5. => {
+                            let p = n.r;
+                            assert!(p.x >= 299.99 && p.x + p.w <= 417.01);
+                            assert!(p.y >= 12.99 && p.y + p.h <= 43.01);
+                            trail.push((p.x, p.y));
+                        }
+                        Shape::Label {
+                            color, size: 13., ..
+                        } => titles.push(color),
+                        _ => (),
+                    }
+                }
+                (trail, titles)
+            };
+            let (start, first) = draw(0., true);
+            let (next, second) = draw(0.25, true);
+            assert!(!start.is_empty() && start != next);
+            assert_eq!(first[0], second[0]);
+            assert_eq!(first[1], second[1]);
+            assert_eq!(draw(0., false), draw(0.3, false));
+            assert!(draw(0., false).0.is_empty());
+            assert_eq!(draw(0., false).1[0], color(theme, MINT));
+            for i in 0..=64 {
+                draw(i as f32 / 64., true);
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -1775,11 +2103,12 @@ mod tests {
         let mut s = frame(
             l,
             Chrome {
+                preview_phase: None,
+                forwards: 0,
                 tabs: &[],
                 active_tab: 0,
                 recent: &[],
                 remote: None,
-                motion: true,
                 notice: "",
             },
         );

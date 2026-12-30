@@ -39,7 +39,12 @@ binary="$target_dir/release/tidetty"
 
 # Package and validate in a private staging directory before replacing a build.
 out="${TIDETTY_DIST_DIR:-$project/dist}"
+if [[ -L "${out%/}" ]]; then
+    echo "输出目录是符号链接，已停止构建。" >&2
+    exit 1
+fi
 mkdir -p "$out"
+out="$(cd "$out" && pwd -P)"
 staging="$(mktemp -d "$out/.packaging.XXXXXXXX")"
 trap 'rm -rf -- "$staging"' EXIT
 bundle="$staging/TideTTY.app"
@@ -55,15 +60,49 @@ fi
 /usr/bin/codesign --force --sign - --timestamp=none "$bundle"
 /usr/bin/codesign --verify --strict --verbose=2 "$bundle"
 
+# Serialize publication to this directory, including the previous-version ZIP.
+exec 9< "$out"
+/usr/bin/lockf -t 0 9
 dest="$out/TideTTY.app"
-previous=""
+archive=""
 if [[ -e "$dest" || -L "$dest" ]]; then
-    previous="$(mktemp -d "$out/previous.XXXXXXXX")/TideTTY.app"
-    mv "$dest" "$previous"
+    info="$dest/Contents/Info.plist"
+    if [[ ! -d "$dest" || -L "$dest" || ! -f "$info" || ! -x "$dest/Contents/MacOS/tidetty" ]] ||
+        ! links="$(find "$dest" -type l -print -quit)" || [[ -n "$links" ]] ||
+        [[ "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$info")" != dev.tidetty.TideTTY ]] ||
+        [[ "$(/usr/bin/plutil -extract CFBundleExecutable raw "$info")" != tidetty ]]; then
+        echo "原有目标不是受支持的 TideTTY 应用，已保留原文件。" >&2
+        exit 1
+    fi
+    /usr/bin/codesign --verify --strict "$dest"
+    version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$info")"
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "旧版本号无效。" >&2; exit 1; }
+
+    # Keep a restorable ZIP, never another indexed app. Link without overwriting.
+    archives="$out/Archives"
+    if [[ -L "$archives" ]]; then
+        echo "归档目录是符号链接，已保留原应用。" >&2
+        exit 1
+    fi
+    mkdir -p "$archives"
+    archive="$archives/TideTTY-$version-${staging##*.}.zip"
+    [[ ! -e "$archive" && ! -L "$archive" ]] || { echo "归档已存在。" >&2; exit 1; }
+    /usr/bin/ditto -c -k --keepParent "$dest" "$staging/backup.zip"
+    /usr/bin/unzip -tq "$staging/backup.zip" >/dev/null
+    /bin/ln "$staging/backup.zip" "$archive"
 fi
-if ! mv "$bundle" "$dest"; then
-    if [[ -n "$previous" ]]; then mv "$previous" "$dest"; fi
-    exit 1
-fi
+
+# An atomic swap leaves the original at its normal path on any failure.
+# Both bundles live on the same volume. EXIT removes the staged copy.
+/usr/bin/cc -x c -o "$staging/publish" - <<'C'
+#include <stdio.h>
+int main(int argc, char **argv) {
+    if (renamex_np(argv[1], argv[2], *argv[3] ? RENAME_SWAP : RENAME_EXCL)) {
+        perror("renamex_np");
+        return 1;
+    }
+}
+C
+"$staging/publish" "$bundle" "$dest" "$archive"
 printf '已构建本机预览版 %s\n' "$dest"
-if [[ -n "$previous" ]]; then printf '上一版保留在 %s\n' "$previous"; fi
+if [[ -n "$archive" ]]; then printf '上一版已归档至 %s\n' "$archive"; fi

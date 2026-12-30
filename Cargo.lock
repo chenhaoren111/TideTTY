@@ -5889,15 +5889,19 @@ dependencies = [
 
 [[package]]
 name = "tidetty"
-version = "0.1.9-alpha.1"
+version = "0.1.21-alpha.1"
 dependencies = [
  "alacritty_terminal",
+ "base64 0.22.1",
  "block2 0.6.2",
  "gpui",
  "gpui_platform",
+ "image",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
  "objc2-uniform-type-identifiers",
  "raw-window-handle",
  "ring",
