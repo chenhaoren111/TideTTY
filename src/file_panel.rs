@@ -39,10 +39,14 @@ impl Layout {
 }
 
 // Reserve all tab navigation controls at the minimum Mac window width.
+pub(super) fn toolbar_start(w: f32) -> f32 {
+    w - 96. - if w < 960. { 30. } else { 78. }
+}
+
 pub(super) fn toggle(s: &mut Scene, l: Layout, m: &Chrome) {
     let small = l.w < 960.;
     let width = if small { 30. } else { 78. };
-    let x = l.w - 96. - width;
+    let x = toolbar_start(l.w);
     tab_bar(s, l.strip().x + 48., x, m, l.settings.motion);
     let active = l.files_width > 0.;
     let c = if active { MINT } else { QUIET };

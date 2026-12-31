@@ -1,5 +1,5 @@
 //! Per-PTY Codex activity. No input, conversation, or window titles are
-//! recorded. A status update can only change the decorative tab indicator.
+//! recorded. Native status also inhibits shell updates inside Codex.
 use super::{Line, Terminal, visible_glyph};
 use std::cell::Cell;
 
@@ -51,16 +51,21 @@ pub(super) struct Activity {
     candidates: u16,
     awaiting_st: Option<Signal>,
     native: Option<bool>,
+    in_codex: bool,
     dialog: bool,
     fallback: Cell<Option<bool>>,
 }
 
 impl Activity {
+    pub(super) fn in_codex(&self) -> bool {
+        self.in_codex
+    }
     pub(super) fn invalidate(&self) {
         self.fallback.set(None);
     }
 
     fn apply(&mut self, signal: Signal) {
+        self.in_codex = !matches!(signal, Signal::Clear);
         match signal {
             Signal::Working => self.native = Some(true),
             Signal::Paused => self.native = Some(false),

@@ -8,6 +8,7 @@ use std::{collections::VecDeque, sync::Arc};
 const THUMB_CAP: usize = 3;
 const THUMB_BYTES: usize = 12 * 1024 * 1024;
 const PAGE_EDGE: u32 = 2048;
+const ZOOM_EDGE: u32 = 3072;
 
 struct Picture {
     image: Arc<RenderImage>,
@@ -16,12 +17,12 @@ struct Picture {
     pages: usize,
 }
 impl Picture {
-    async fn decode(bytes: &[u8], page: usize, edge: u32) -> Result<Self, String> {
+    async fn decode(bytes: &Arc<Vec<u8>>, page: usize, edge: u32) -> Result<Self, String> {
         // Quartz work already in progress cannot be interrupted. Bound the
         // number of concurrent decodes across tabs and leave queued work cancellable.
         static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
         let _permit = DECODERS.acquire().await.map_err(|_| "预览已关闭")?;
-        let frame = preview_render::render(bytes, page, edge)?;
+        let frame = preview_render::render_shared(bytes, page, edge)?;
         let pix = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
             .ok_or_else(|| "无法读取图像像素".to_string())?;
         Ok(Self {
@@ -67,6 +68,8 @@ impl Picture {
 
 struct Viewer {
     name: String,
+    pdf: bool,
+    source_size: Option<u64>,
     bytes: Option<Arc<Vec<u8>>>,
     image: Option<Picture>,
     page: usize,
@@ -81,7 +84,9 @@ struct Viewer {
 impl Viewer {
     fn new(name: String) -> Self {
         Self {
+            pdf: name.to_ascii_lowercase().ends_with(".pdf"),
             name,
+            source_size: None,
             bytes: None,
             image: None,
             page: 0,
@@ -92,6 +97,25 @@ impl Viewer {
             error: None,
             task: None,
             edge: PAGE_EDGE,
+        }
+    }
+    fn set_source(&mut self, bytes: Arc<Vec<u8>>) {
+        self.pdf = bytes.starts_with(b"%PDF-");
+        self.source_size = Some(bytes.len() as u64);
+        self.bytes = Some(bytes);
+    }
+    fn decoded(&mut self, result: Result<Picture, String>) {
+        match result {
+            Ok(pic) => {
+                self.pages = pic.pages;
+                self.image = Some(pic);
+                // Further zoom and fit only scale this bitmap. Keep the source
+                // for page changes, a sharper decode, or retrying a failure.
+                if self.pages == 1 && self.edge == ZOOM_EDGE {
+                    self.bytes = None;
+                }
+            }
+            Err(reason) => self.error = Some(reason),
         }
     }
     fn move_by(&mut self, x: f32, y: f32, area: Rect) {
@@ -125,7 +149,7 @@ impl Media {
     pub(super) fn waiting_for_file(&self) -> bool {
         self.view
             .as_ref()
-            .is_some_and(|v| v.bytes.is_none() && v.error.is_none())
+            .is_some_and(|v| v.source_size.is_none() && v.error.is_none())
     }
     pub(super) fn fail(&mut self, reason: String) {
         if let Some(v) = &mut self.view {
@@ -226,7 +250,7 @@ impl Tide {
     }
     pub(super) fn preview_received(&mut self, data: Vec<u8>, cx: &mut Context<Self>) {
         if let Some(v) = &mut self.media.view {
-            v.bytes = Some(Arc::new(data));
+            v.set_source(Arc::new(data));
             self.render_page(cx);
         }
     }
@@ -260,13 +284,7 @@ impl Tide {
                 if let Some(pic) = v.image.take() {
                     pic.release(cx);
                 }
-                match result {
-                    Ok(pic) => {
-                        v.pages = pic.pages;
-                        v.image = Some(pic);
-                    }
-                    Err(reason) => v.error = Some(reason),
-                }
+                v.decoded(result);
                 cx.notify();
             });
         }));
@@ -298,7 +316,7 @@ impl Tide {
                 if let Some(old) = v.image.take() {
                     old.release(cx);
                 }
-                v.edge = if v.zoom > 1. { 3072 } else { PAGE_EDGE };
+                v.edge = if v.zoom > 1. { ZOOM_EDGE } else { PAGE_EDGE };
                 redraw = true;
             }
             Fit => v.zoom = 1.,
@@ -307,8 +325,8 @@ impl Tide {
         }
         v.dragging = None;
         v.pan = (0., 0.);
-        if v.zoom > 1. && v.edge < 3072 && v.bytes.is_some() {
-            v.edge = 3072;
+        if v.zoom > 1. && v.edge < ZOOM_EDGE && v.bytes.is_some() {
+            v.edge = ZOOM_EDGE;
             redraw = true;
         }
         if redraw {
@@ -427,7 +445,7 @@ impl Tide {
                         "内嵌图片"
                     };
                     let mut v = Viewer::new(name.into());
-                    v.bytes = Some(th.bytes.clone());
+                    v.set_source(th.bytes.clone());
                     t.media.view = Some(v);
                     t.show(Some(Panel::Preview), cx);
                     t.render_page(cx);
@@ -521,10 +539,6 @@ impl Tide {
                 .border_color(ink(0x293141))
         };
         let ready = v.image.is_some();
-        let pdf = v.bytes.as_ref().map_or_else(
-            || v.name.to_ascii_lowercase().ends_with(".pdf"),
-            |b| b.starts_with(b"%PDF-"),
-        );
         let header = bar()
             .rounded_t(px(17.))
             .top_0()
@@ -539,7 +553,7 @@ impl Tide {
                     .text_color(ink(MINT))
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(if pdf { "PDF" } else { "图片" }),
+                    .child(if v.pdf { "PDF" } else { "图片" }),
             )
             .child(
                 div()
@@ -562,9 +576,9 @@ impl Tide {
             .child(btn("fit", "适应窗口", Fit, ready))
             .child(div().mx(px(6.)).w(px(1.)).h(px(16.)).bg(ink(0x394457)))
             .child(btn("close-view", "×", Close, true));
-        let size = v.bytes.as_ref().map_or_else(
+        let size = v.source_size.map_or_else(
             || "远程预览".into(),
-            |b| format!("远程预览  ·  {}", files::bytes(b.len() as u64)),
+            |n| format!("远程预览  ·  {}", files::bytes(n)),
         );
         let mut footer = bar()
             .rounded_b(px(17.))
@@ -680,5 +694,65 @@ impl Media {
         let v = self.view.as_ref()?;
         v.image.as_ref()?;
         Some((v.page + 1, v.pages, (v.zoom * 100.).round() as u32))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn picture(pages: usize) -> Picture {
+        let frame = image::Frame::new(image::RgbaImage::new(2, 2));
+        Picture {
+            image: Arc::new(RenderImage::new(vec![frame])),
+            width: 2.,
+            height: 2.,
+            pages,
+        }
+    }
+
+    #[test]
+    fn zoomed_single_page_releases_source_but_keeps_metadata_and_bitmap() {
+        let mut media = Media {
+            view: Some(Viewer::new("scan.png".into())),
+            ..Media::default()
+        };
+        assert!(media.waiting_for_file());
+        let v = media.view.as_mut().unwrap();
+        let bytes = Arc::new(b"%PDF-1.7".to_vec());
+        let source = Arc::downgrade(&bytes);
+        v.set_source(bytes);
+        v.decoded(Ok(picture(1)));
+        assert!(source.upgrade().is_some());
+        v.edge = ZOOM_EDGE;
+        v.decoded(Ok(picture(1)));
+        assert!(source.upgrade().is_none());
+        assert!(v.image.is_some() && v.pdf);
+        assert_eq!(v.source_size, Some(8));
+        assert!(!media.waiting_for_file());
+    }
+
+    #[test]
+    fn zoom_preserves_source_for_page_changes_and_decode_failures() {
+        for result in [Ok(picture(2)), Err("decode failed".into())] {
+            let mut v = Viewer::new("pages.pdf".into());
+            let bytes = Arc::new(b"%PDF-1.7".to_vec());
+            v.set_source(bytes.clone());
+            v.edge = ZOOM_EDGE;
+            v.decoded(result);
+            assert!(Arc::ptr_eq(v.bytes.as_ref().unwrap(), &bytes));
+        }
+    }
+
+    #[test]
+    fn zoom_does_not_discard_a_thumbnail_source() {
+        let bytes = Arc::new(b"image".to_vec());
+        let mut v = Viewer::new("inline.pdf".into());
+        v.set_source(bytes.clone());
+        v.edge = ZOOM_EDGE;
+        v.decoded(Ok(picture(1)));
+        assert!(!v.pdf);
+        assert_eq!(Arc::strong_count(&bytes), 1);
+        assert_eq!(bytes.as_slice(), b"image");
     }
 }

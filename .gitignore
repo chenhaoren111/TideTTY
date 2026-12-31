@@ -16,3 +16,4 @@ passwords-v1/
 *.bundle
 *.log
 __pycache__/
+/xtask/target/

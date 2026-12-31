@@ -100,6 +100,9 @@ impl Tide {
         for field in &self.fields {
             field.update(cx, |f, cx| f.set_theme(theme, cx));
         }
+        if let Some(field) = self.tab_menu.as_ref().and_then(|menu| menu.field.as_ref()) {
+            field.update(cx, |f, cx| f.set_theme(theme, cx));
+        }
         self.ime.update(cx, |ime, cx| ime.set_theme(theme, cx));
     }
 

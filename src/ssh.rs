@@ -420,12 +420,27 @@ async fn login(
     }
 }
 
-async fn output(events: &Output, bytes: &[u8]) -> Result<()> {
-    for part in bytes.chunks(32 * 1024) {
-        events
-            .send(Event::Data(part.to_vec()))
+async fn output(events: &Output, bytes: impl AsRef<[u8]> + Into<Vec<u8>>) -> Result<()> {
+    const CHUNK: usize = 32 * 1024;
+    if bytes.as_ref().is_empty() {
+        return Ok(());
+    }
+    if bytes.as_ref().len() <= CHUNK {
+        // russh delivers Bytes. Reclaim an exclusively owned packet and
+        // discard spare capacity so a small slice cannot pin a large buffer.
+        let packet = bytes.into().into_boxed_slice().into_vec();
+        return events
+            .send(Event::Data(packet))
             .await
-            .map_err(|_| CANCELLED.to_string())?;
+            .map_err(|_| CANCELLED.to_string());
+    }
+    // Never convert a shared oversized packet into a second full-sized Vec.
+    for part in bytes.as_ref().chunks(CHUNK) {
+        events
+            .reserve()
+            .await
+            .map_err(|_| CANCELLED.to_string())?
+            .send(Event::Data(part.to_vec()));
     }
     Ok(())
 }
@@ -439,7 +454,7 @@ async fn confirmed(channel: &mut Shell, events: &Output, operation: &str) -> Res
                 return Err(format!("服务器拒绝了{operation}"));
             }
             Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
-                output(events, &data).await?
+                output(events, data).await?
             }
             Some(
                 ChannelMsg::Eof
@@ -505,7 +520,7 @@ async fn interactive(
             };
             match message {
                 Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
-                    output(events, &data).await?
+                    output(events, data).await?
                 }
                 Some(ChannelMsg::ExitStatus { exit_status }) => {
                     exit = Some(format!("远端已退出，状态码 {exit_status}"))
@@ -515,7 +530,9 @@ async fn interactive(
                     eof = Some(Instant::now() + Duration::from_secs(2));
                 }
                 Some(ChannelMsg::Close) | None => {
-                    return Ok(exit.unwrap_or_else(|| "远端连接已关闭".into()));
+                    return Ok(
+                        exit.unwrap_or_else(|| "连接已中断，请检查网络或服务器状态。".into())
+                    );
                 }
                 _ => {}
             }
@@ -689,21 +706,73 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn ordinary_output_reuses_the_russh_packet_when_unique() {
+        let (events, mut received) = mpsc::channel(1);
+        output(&events, Vec::new()).await.unwrap();
+        assert!(received.try_recv().is_err());
+        for len in [1, 32768] {
+            let message = ChannelMsg::Data {
+                data: vec![b'x'; len].into(),
+            };
+            let ChannelMsg::Data { data } = message else {
+                unreachable!()
+            };
+            // russh clones a handle into the channel, then drops its own.
+            let packet = data.clone();
+            drop(data);
+            let ptr = packet.as_ptr();
+            output(&events, packet).await.unwrap();
+            let Ok(Event::Data(chunk)) = received.try_recv() else {
+                panic!("expected bytes")
+            };
+            assert_eq!(chunk.as_ptr(), ptr);
+            assert_eq!(chunk.len(), len);
+            assert!(chunk.iter().all(|&b| b == b'x'));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sliced_output_does_not_retain_the_original_allocation() {
+        let (events, mut received) = mpsc::channel(1);
+        let message = ChannelMsg::ExtendedData {
+            data: vec![b'y'; 65536].into(),
+            ext: 1,
+        };
+        let ChannelMsg::ExtendedData { data, .. } = message else {
+            unreachable!()
+        };
+        let slice = data.slice(200..210);
+        drop(data);
+        output(&events, slice).await.unwrap();
+        let Ok(Event::Data(chunk)) = received.try_recv() else {
+            panic!("expected bytes")
+        };
+        assert_eq!(chunk, [b'y'; 10]);
+        assert_eq!(chunk.capacity(), chunk.len());
+        drop(received);
+        assert_eq!(output(&events, vec![0]).await.unwrap_err(), CANCELLED);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn output_obeys_backpressure_without_reordering() {
         let (events, mut received) = mpsc::channel(1);
         let bytes: Vec<u8> = (0..=255).cycle().take(70001).collect();
+        let message = ChannelMsg::Data { data: bytes.into() };
+        let ChannelMsg::Data { data } = message else {
+            unreachable!()
+        };
         let gather = async {
             let mut rebuilt = Vec::new();
-            while rebuilt.len() < bytes.len() {
+            while rebuilt.len() < data.len() {
                 let Some(Event::Data(chunk)) = received.recv().await else {
                     panic!("expected bytes")
                 };
                 assert!(chunk.len() <= 32768);
                 rebuilt.extend(chunk);
             }
-            assert_eq!(bytes, rebuilt);
+            assert_eq!(data.as_ref(), rebuilt.as_slice());
         };
-        let (sent, ()) = tokio::join!(output(&events, &bytes), gather);
+        let (sent, ()) = tokio::join!(output(&events, data.clone()), gather);
         assert!(sent.is_ok());
     }
 }

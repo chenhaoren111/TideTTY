@@ -14,7 +14,7 @@ pub(super) struct CellHit {
 }
 
 impl CellHit {
-    fn at(l: Layout, pos: Point<Pixels>) -> Self {
+    pub(super) fn at(l: Layout, pos: Point<Pixels>) -> Self {
         let x = (f32::from(pos.x) - l.ox) / l.cw;
         let y = (f32::from(pos.y) - l.oy) / l.lh;
         let col = (x as usize).min(l.cols as usize - 1);
@@ -150,8 +150,10 @@ impl Tide {
         }
     }
 
-    fn accepts_pointer(&self, cx: &Context<Self>) -> bool {
+    pub(super) fn accepts_pointer(&self, cx: &Context<Self>) -> bool {
         self.front
+            && self.disconnected.is_none()
+            && self.tab_menu.is_none()
             && self.panel.is_none()
             && self.fading.is_none()
             && !self.ime.read(cx).composing()

@@ -6,6 +6,15 @@ use std::rc::Rc;
 pub(super) enum Command {
     Open(Start),
     Select(u64),
+    Rename {
+        id: u64,
+        title: String,
+    },
+    Reorder {
+        source: u64,
+        anchor: u64,
+        after: bool,
+    },
     Close(u64),
     Remove,
     Changed,
@@ -53,12 +62,19 @@ impl Workspace {
             .unwrap_or(true)
         });
         cx.observe_window_activation(w, |this, w, cx| {
-            if w.is_window_active()
-                && let Some(current) = this.tabs.get(this.active)
-            {
+            if let Some(current) = this.tabs.get(this.active) {
                 current.update(cx, |t, cx| {
-                    t.refresh_local();
-                    cx.notify()
+                    if w.is_window_active() {
+                        t.refresh_local();
+                        cx.notify();
+                    } else {
+                        if t.tab_strip.cancel() {
+                            cx.notify();
+                        }
+                        if t.tab_menu.as_ref().is_some_and(|m| m.field.is_none()) {
+                            t.dismiss_tab_menu(w, cx);
+                        }
+                    }
                 });
             }
         })
@@ -86,6 +102,22 @@ impl Workspace {
             match cmd {
                 Command::Changed => {}
                 Command::Open(start) => this.add(start.clone(), w, cx),
+                Command::Rename { id, title } => {
+                    // Resolve the right-clicked tab, even when another tab owns the keyboard.
+                    if let Some(tab) = this.tabs.iter().find(|t| t.read(cx).id == *id) {
+                        tab.update(cx, |t, _| {
+                            t.tab_title = (!title.is_empty()).then(|| title.clone());
+                        });
+                        this.update_bar(cx);
+                    }
+                }
+                Command::Reorder {
+                    source,
+                    anchor,
+                    after,
+                } => {
+                    this.reorder(*source, *anchor, *after, cx);
+                }
                 Command::Select(target) | Command::Close(target) => {
                     let Some(index) = this.tabs.iter().position(|t| t.read(cx).id == *target)
                     else {
@@ -106,6 +138,27 @@ impl Workspace {
         .detach();
         self.tabs.push(tab);
         self.switch(self.tabs.len() - 1, w, cx);
+    }
+
+    fn reorder(&mut self, source: u64, anchor: u64, after: bool, cx: &mut Context<Self>) {
+        let index = |id| self.tabs.iter().position(|t| t.read(cx).id == id);
+        let (Some(from), Some(target)) = (index(source), index(anchor)) else {
+            return;
+        };
+        if from == target {
+            return;
+        }
+        let to = target + usize::from(after) - usize::from(from < target);
+        if from == to {
+            return;
+        }
+        // Keep the focused entity, its input method and running PTY untouched.
+        let active = self.tabs[self.active].clone();
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = self.tabs.iter().position(|t| *t == active).unwrap();
+        self.update_bar(cx);
+        cx.notify();
     }
 
     fn remove(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
@@ -131,6 +184,9 @@ impl Workspace {
             return;
         }
         let expanded = self.tabs[self.active].update(cx, |t, cx| {
+            if matches!(t.panel, Some(Panel::Paste { .. })) {
+                t.show(None, cx);
+            }
             // Restore the exact field, including after a mouse-based tab switch.
             if matches!(t.panel, Some(Panel::New | Panel::Forwards))
                 && let Some(index) = t
@@ -142,7 +198,10 @@ impl Workspace {
             }
             t.front = false;
             t.glow.clear();
+            t.scroll_px = 0.;
             t.title_bar.cancel();
+            t.tab_strip = Default::default();
+            t.tab_menu = None;
             t.path_link.reset();
             t.selecting = None;
             t.header = Vec::new();

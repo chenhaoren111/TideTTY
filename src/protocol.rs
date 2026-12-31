@@ -124,6 +124,8 @@ impl ForwardSpec {
     }
 }
 pub enum Input {
+    /// Attempt ID, Mac loopback proxy port, remote loopback port (0 = automatic).
+    ShareProxy(u64, u16, u16),
     Forward(u64, ForwardSpec),
     StopForward(u64),
     Files(Box<crate::files::Job>),
@@ -134,6 +136,7 @@ pub enum Input {
     Close,
 }
 pub enum Event {
+    ProxyForwarded(u64, u16),
     Forwarded(u64),
     ForwardStopped(u64, Option<String>),
     Files(crate::files::Update),
@@ -153,8 +156,15 @@ pub enum Event {
     Disconnected(String),
 }
 
-pub fn special_key(key: &str, ctrl: bool, alt: bool, app_cursor: bool) -> Option<Vec<u8>> {
-    if ctrl {
+#[derive(Clone, Copy, Default)]
+pub struct KeyModifiers {
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+}
+
+pub fn special_key(key: &str, mods: KeyModifiers, app_cursor: bool) -> Option<Vec<u8>> {
+    if mods.ctrl {
         if key.len() == 1 {
             let b = key.as_bytes()[0].to_ascii_uppercase();
             if (b'@'..=b'_').contains(&b) {
@@ -165,20 +175,26 @@ pub fn special_key(key: &str, ctrl: bool, alt: bool, app_cursor: bool) -> Option
             return Some(vec![0]);
         }
     }
-    if alt && key.len() == 1 && key.is_ascii() {
+    if mods.alt && key.len() == 1 && key.is_ascii() {
         return Some(vec![27, key.as_bytes()[0]]);
     }
     let arrow = match key {
-        "up" => "A",
-        "down" => "B",
-        "right" => "C",
-        "left" => "D",
-        "home" => "H",
-        "end" => "F",
-        _ => "",
+        "up" => Some(b'A'),
+        "down" => Some(b'B'),
+        "right" => Some(b'C'),
+        "left" => Some(b'D'),
+        "home" => Some(b'H'),
+        "end" => Some(b'F'),
+        _ => None,
     };
-    if !arrow.is_empty() {
-        return Some(format!("\x1b{}{}", if app_cursor { 'O' } else { '[' }, arrow).into_bytes());
+    if let Some(code) = arrow {
+        // xterm modified cursor keys use CSI 1;M even in application cursor mode.
+        let modifier = 1 + u8::from(mods.shift) + 2 * u8::from(mods.alt) + 4 * u8::from(mods.ctrl);
+        return Some(if modifier == 1 {
+            vec![0x1b, if app_cursor { b'O' } else { b'[' }, code]
+        } else {
+            vec![0x1b, b'[', b'1', b';', b'0' + modifier, code]
+        });
     }
     Some(
         match key {
@@ -208,19 +224,35 @@ pub fn special_key(key: &str, ctrl: bool, alt: bool, app_cursor: bool) -> Option
         .to_vec(),
     )
 }
-pub fn paste_bytes(text: &str, bracketed: bool) -> Result<Vec<u8>, &'static str> {
-    if text.len() > 65536
-        || text
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
-    {
-        return Err("已拦截控制字符或大于 64 KiB 的粘贴内容");
+pub fn normalized_paste(text: &str) -> Result<std::borrow::Cow<'_, str>, &'static str> {
+    if text.len() > 64 * 1024 {
+        return Err("粘贴内容超过 64 KiB，请分段粘贴");
     }
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    Ok(if bracketed {
-        format!("\x1b[200~{text}\x1b[201~").into_bytes()
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+    {
+        return Err("已拦截含控制字符的粘贴内容");
+    }
+    Ok(if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n").into()
     } else {
-        text.replace('\n', "\r").into_bytes()
+        text.into()
+    })
+}
+
+pub fn paste_bytes(text: &str, bracketed: bool) -> Result<Vec<u8>, &'static str> {
+    let text = normalized_paste(text)?;
+    Ok(if bracketed {
+        let mut bytes = Vec::with_capacity(text.len() + 12);
+        bytes.extend_from_slice(b"\x1b[200~");
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.extend_from_slice(b"\x1b[201~");
+        bytes
+    } else {
+        text.bytes()
+            .map(|c| if c == b'\n' { b'\r' } else { c })
+            .collect()
     })
 }
 
@@ -250,13 +282,41 @@ mod tests {
     }
     #[test]
     fn terminal_keys() {
-        assert_eq!(special_key("c", true, false, false), Some(vec![3]));
-        assert_eq!(special_key("up", false, false, true).unwrap(), b"\x1bOA");
-        assert!(special_key("a", false, false, false).is_none());
+        let plain = KeyModifiers::default();
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..plain
+        };
+        let alt = KeyModifiers { alt: true, ..plain };
+        let shift = KeyModifiers {
+            shift: true,
+            ..plain
+        };
+        assert_eq!(special_key("c", ctrl, false), Some(vec![3]));
+        assert_eq!(special_key("b", alt, false).unwrap(), b"\x1bb");
+        assert_eq!(special_key("up", plain, true).unwrap(), b"\x1bOA");
+        assert!(special_key("a", plain, false).is_none());
+        for app_cursor in [false, true] {
+            assert_eq!(
+                special_key("left", shift, app_cursor).unwrap(),
+                b"\x1b[1;2D"
+            );
+            assert_eq!(special_key("up", alt, app_cursor).unwrap(), b"\x1b[1;3A");
+            assert_eq!(special_key("home", ctrl, app_cursor).unwrap(), b"\x1b[1;5H");
+        }
     }
     #[test]
     fn pasted_control_characters() {
-        assert!(paste_bytes("a\x1b[201~", true).is_err());
+        for bracketed in [true, false] {
+            for blocked in ["a\n\x1b[201~", "a\n\x00b", "\u{9b}201~", "a\r\n\x7f"] {
+                assert!(paste_bytes(blocked, bracketed).is_err());
+            }
+            assert!(paste_bytes(&"a".repeat(65537), bracketed).is_err());
+        }
+        assert_eq!(
+            paste_bytes("a\r\n\tb\r\n\n  c\r", false).unwrap(),
+            b"a\r\tb\r\r  c\r"
+        );
         assert_eq!(
             paste_bytes("行1\r\n行2", true).unwrap(),
             "\x1b[200~行1\n行2\x1b[201~".as_bytes()

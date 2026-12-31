@@ -190,6 +190,31 @@ fn connect_mock(
 }
 
 #[gpui::test]
+fn terminal_forwards_modified_arrows_to_ssh(cx: &mut TestAppContext) {
+    let (view, mut v) = workspace(cx);
+    let (events, mut input) = connect_mock(&mut v, &view, "keys.example");
+    for (mode, plain_left) in [("\x1b[?1l", "\x1b[D"), ("\x1b[?1h", "\x1bOD")] {
+        events.try_send(Event::Data(mode.into())).unwrap();
+        v.run_until_parked();
+        for (key, expected) in [
+            ("left", plain_left),
+            ("shift-left", "\x1b[1;2D"),
+            ("shift-right", "\x1b[1;2C"),
+            ("alt-up", "\x1b[1;3A"),
+            ("ctrl-down", "\x1b[1;5B"),
+            ("ctrl-alt-shift-left", "\x1b[1;8D"),
+        ] {
+            v.simulate_keystrokes(key);
+            let Ok(Input::Data(bytes)) = input.try_recv() else {
+                panic!("missing terminal input for {key}");
+            };
+            assert_eq!(bytes, expected.as_bytes(), "{mode:?} {key}");
+            assert!(input.try_recv().is_err(), "duplicate input for {key}");
+        }
+    }
+}
+
+#[gpui::test]
 fn opening_and_closing_another_window_leaves_the_first_pipe_live(cx: &mut TestAppContext) {
     let (view, mut v) = workspace(cx);
     let (events, mut incoming) = connect_mock(&mut v, &view, "alpha.test");
@@ -238,7 +263,9 @@ fn opening_and_closing_another_window_leaves_the_first_pipe_live(cx: &mut TestAp
     v.update(|_, cx| {
         let t = view.read(cx);
         assert!(!t.live && t.pipe.is_none());
-        assert_eq!(t.panel, Some(Panel::Error));
+        assert_eq!(t.panel, None);
+        assert_eq!(t.info().state, TabState::Disconnected);
+        assert_eq!(t.disconnected.as_deref(), Some("closed"));
     });
     assert!(events.is_closed());
 }
@@ -459,7 +486,7 @@ fn opening_same_saved_host_and_recent_target_never_reuses_a_live_tab(cx: &mut Te
     });
     assert!(b.events.try_send(Event::Connected).is_ok());
     v.run_until_parked();
-    click(&mut v, 70., 302.);
+    click(&mut v, 70., 344.);
     let c = attempt(&mut v);
     for request in [&a, &b, &c] {
         assert_eq!(request.profile, p);
@@ -1007,7 +1034,7 @@ fn offline_file_button_connects_selected_host_without_a_second_login(cx: &mut Te
     );
     v.run_until_parked();
     v.update(|_, cx| assert!(view.read(cx).live));
-    click(&mut v, 70., 302.);
+    click(&mut v, 70., 344.);
     let other = attempt(&mut v);
     assert_eq!(other.profile, peer.profile);
     v.update(|w, cx| {
@@ -1594,7 +1621,9 @@ fn terminal_selection_drag_reverse_multiline_and_paste_protections(cx: &mut Test
     v.simulate_mouse_up(end, MouseButton::Left, Default::default());
     assert_eq!(test_clipboard(&mut v).as_deref(), Some("DEF\n中文"));
     terminal_click(&mut v, end, MouseButton::Right, 1);
-    assert!(input.is_empty(), "no multilines");
+    assert!(matches!(input.try_recv(), Ok(Input::Data(bytes))
+        if bytes == "\x1b[200~DEF\n中文\x1b[201~".as_bytes()));
+    assert!(input.is_empty(), "paste must not add a separate Enter");
     v.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("x\x1b[1m".into())));
     terminal_click(&mut v, end, MouseButton::Right, 1);
     assert!(input.is_empty(), "no escape sequences");
@@ -1857,6 +1886,37 @@ fn assert_reveal_job(input: &mut mpsc::Receiver<Input>, path: &str) {
         }
     }
     assert_eq!(requests, 1, "jump directly, without first opening home");
+}
+
+#[gpui::test]
+fn terminal_canvas_paints_ansi_spaces_and_wide_cells_on_the_grid(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    let (events, _input) = connect_mock(&mut v, &tab, "colors.example");
+    let text = "x\x1b[48;2;1;2;3m  中e\u{301}\x1b[0m";
+    assert!(
+        events
+            .try_send(Event::Data(text.as_bytes().to_vec()))
+            .is_ok()
+    );
+    v.run_until_parked();
+    v.update(|w, cx| {
+        let t = tab.read(cx);
+        let l = t.layout(w, t.now());
+        let scale = w.scale_factor();
+        let quads: Vec<_> = w
+            .painted_quads()
+            .into_iter()
+            .filter(|q| q.background.as_solid() == Some(rgb(0x010203).into()))
+            .collect();
+        assert_eq!(quads.len(), 3);
+        for (q, (left, right)) in quads.iter().zip([(1, 3), (3, 5), (5, 6)]) {
+            let x = |col| w.pixel_snap(px(l.ox)) + w.pixel_snap(px(l.cw * col as f32));
+            let y = w.pixel_snap(px(l.oy));
+            let expected = Bounds::from_corners(point(x(left), y), point(x(right), y + px(l.lh)));
+            assert_eq!(q.bounds, expected.scale(scale));
+            assert!(q.content_mask.bounds.contains(&q.bounds.origin));
+        }
+    });
 }
 
 #[gpui::test]
@@ -2494,4 +2554,1424 @@ fn busy_glow_leaves_terminal_asleep_and_moves_with_the_active_tab(cx: &mut TestA
     v.run_until_parked();
     v.update(|_, cx| assert!(!a.read(cx).glow.contains(id)));
     assert!(a_in.is_empty() && b_in.is_empty());
+}
+
+fn wheel_at(v: &mut VisualTestContext, l: Layout, delta: gpui::ScrollDelta, shift: bool) {
+    v.simulate_event(ScrollEvent {
+        position: terminal_point(l, 12.5, 5),
+        delta,
+        modifiers: gpui::Modifiers {
+            shift,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    v.run_until_parked();
+}
+
+fn wheel_lines(count: f32) -> gpui::ScrollDelta {
+    gpui::ScrollDelta::Lines(point(0., count))
+}
+
+const CAPTURE: &[u8] = b"\x1b[?1049h\x1b[?1007l\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h";
+const RELEASE: &[u8] = b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1007h\x1b[?1049l";
+
+#[gpui::test]
+fn terminal_wheel_reaches_fullscreen_codex_then_returns_to_history(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    let (events, mut input) = connect_mock(&mut v, &tab, "wheel.example");
+    let l = v.update(|w, cx| tab.read(cx).layout(w, 0.));
+    events
+        .try_send(Event::Data(b"sample\r\n".repeat(90)))
+        .unwrap();
+    events
+        .try_send(Event::Data(CAPTURE[..19].to_vec()))
+        .unwrap();
+    v.run_until_parked();
+    events
+        .try_send(Event::Data(CAPTURE[19..].to_vec()))
+        .unwrap();
+    v.run_until_parked();
+
+    wheel_at(&mut v, l, wheel_lines(1.), false);
+    assert!(matches!(input.try_recv(),Ok(Input::Data(data)) if data==b"\x1b[<64;13;6M"));
+    wheel_at(&mut v, l, wheel_lines(-2.), false);
+    assert!(
+        matches!(input.try_recv(),Ok(Input::Data(data)) if data==b"\x1b[<65;13;6M\x1b[<65;13;6M")
+    );
+    wheel_at(&mut v, l, wheel_lines(2.), true);
+    assert!(input.is_empty());
+    events.try_send(Event::Data(RELEASE.to_vec())).unwrap();
+    v.run_until_parked();
+
+    wheel_at(&mut v, l, wheel_lines(3.), false);
+    let cursor = |v: &mut VisualTestContext| {
+        v.update(|_, cx| tab.read(cx).pipe.as_ref().unwrap().terminal.screen().cursor)
+    };
+    assert!(cursor(&mut v).is_none());
+    wheel_at(&mut v, l, wheel_lines(-3.), false);
+    assert!(cursor(&mut v).is_some());
+    assert!(input.is_empty());
+}
+
+#[gpui::test]
+fn terminal_wheel_respects_gestures_tabs_and_modal_panels(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    let (events, mut input) = connect_mock(&mut v, &tab, "first.example");
+    let l = v.update(|w, cx| tab.read(cx).layout(w, 0.));
+    let half = gpui::ScrollDelta::Pixels(point(px(0.), px(l.lh * 0.5)));
+    wheel_at(&mut v, l, half, false);
+    events.try_send(Event::Data(CAPTURE.to_vec())).unwrap();
+    v.run_until_parked();
+    wheel_at(&mut v, l, half, false);
+    assert!(input.is_empty());
+    wheel_at(&mut v, l, half, false);
+    assert!(matches!(input.try_recv(), Ok(Input::Data(data)) if data==b"\x1b[<64;13;6M"));
+
+    v.simulate_keystrokes("cmd-,");
+    wheel_at(&mut v, l, wheel_lines(1.), false);
+    v.simulate_keystrokes("escape");
+    wheel_at(&mut v, l, half, false);
+    v.simulate_keystrokes("cmd-t");
+    let second = v.update(|w, cx| active_tab(w, cx));
+    let (next, mut other) = connect_mock(&mut v, &second, "second.example");
+    next.try_send(Event::Data(CAPTURE.to_vec())).unwrap();
+    v.run_until_parked();
+    wheel_at(&mut v, l, wheel_lines(-1.), false);
+    assert!(matches!(other.try_recv(), Ok(Input::Data(data)) if data==b"\x1b[<65;13;6M"));
+    v.simulate_keystrokes("cmd-1");
+    wheel_at(&mut v, l, half, false);
+    assert!(input.is_empty() && other.is_empty());
+}
+
+#[gpui::test]
+fn terminal_wheel_bursts_leave_room_for_keyboard(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    let (events, mut input) = connect_mock(&mut v, &tab, "busy.example");
+    let l = v.update(|w, cx| tab.read(cx).layout(w, 0.));
+    events.try_send(Event::Data(CAPTURE.to_vec())).unwrap();
+    v.run_until_parked();
+    for _ in 0..18 {
+        wheel_at(&mut v, l, wheel_lines(2000.), false);
+    }
+    v.simulate_input("a");
+    v.update(|_, cx| assert!(tab.read(cx).live));
+    let mut reports = 0;
+    while let Ok(Input::Data(data)) = input.try_recv() {
+        if data == b"a" {
+            assert!(reports > 0 && input.is_empty());
+            return;
+        }
+        assert_eq!(data, b"\x1b[<64;13;6M".repeat(32));
+        reports += 1;
+    }
+    panic!("keyboard input was lost");
+}
+
+fn tab_bounds(v: &mut VisualTestContext) -> Vec<Rect> {
+    v.update(|w, cx| active_tab(w, cx).read(cx).tab_strip.bounds())
+}
+fn tab_order(v: &mut VisualTestContext) -> Vec<u64> {
+    v.update(|w, cx| {
+        let ws = w.root::<Workspace>().unwrap().unwrap();
+        let ws = ws.read(cx);
+        let ids: Vec<_> = ws.tabs.iter().map(|t| t.read(cx).id).collect();
+        let t = active_tab(w, cx);
+        assert!(t.read(cx).front);
+        assert!(
+            t.read(cx)
+                .header
+                .iter()
+                .map(|t| t.id)
+                .eq(ids.iter().copied())
+        );
+        ids
+    })
+}
+
+#[gpui::test]
+fn tab_drag_reorders_real_sessions_without_rerouting_input(cx: &mut TestAppContext) {
+    let (a, mut v) = workspace(cx);
+    let (a_out, a_in) = connect_mock(&mut v, &a, "lab.test");
+    v.simulate_keystrokes("cmd-t");
+    let b = v.update(|w, cx| active_tab(w, cx));
+    let (_b_out, mut b_in) = connect_mock(&mut v, &b, "build.test");
+    v.simulate_keystrokes("cmd-t");
+    let c = v.update(|w, cx| active_tab(w, cx));
+    let (_c_out, c_in) = connect_mock(&mut v, &c, "web.test");
+    v.simulate_keystrokes("cmd-t");
+    let d = v.update(|w, cx| active_tab(w, cx));
+    let (d_out, mut d_in) = connect_mock(&mut v, &d, "lab.test");
+    let left = MouseButton::Left;
+    let slots = tab_bounds(&mut v);
+    let start = point(px(slots[3].x + 24.), px(28.));
+    let target = point(px(slots[1].x - 2.), px(28.));
+    v.simulate_mouse_down(start, left, Default::default());
+    v.simulate_mouse_move(target, left, Default::default());
+    // A redraw from both live output and a background status change must
+    // keep the drag attached to the original session until release.
+    a_out
+        .try_send(Event::Data(
+            b"\x1b]7501;state=working:app=codex\x07".to_vec(),
+        ))
+        .unwrap();
+    d_out
+        .try_send(Event::Data(b"session four".to_vec()))
+        .unwrap();
+    v.run_until_parked();
+    assert_eq!(tab_order(&mut v), [1, 2, 3, 4]);
+    v.update(|w, cx| {
+        assert!(d.read(cx).tab_strip.dragging());
+        assert!(
+            w.painted_quads()
+                .iter()
+                .any(|q| q.background.as_solid() == Some(rgb(MINT).into())
+                    && q.bounds.size.width == px(2.).scale(w.scale_factor())
+                    && q.bounds.size.height == px(30.).scale(w.scale_factor()))
+        );
+    });
+    v.simulate_mouse_up(target, left, Default::default());
+    assert_eq!(tab_order(&mut v), [1, 4, 2, 3]);
+    v.update(|w, cx| {
+        assert!(active_tab(w, cx) == d);
+        let t = d.read(cx);
+        assert!(t.header[0].busy);
+        assert_eq!(t.header[1].ordinal, 2);
+        assert_eq!(
+            t.pipe.as_ref().unwrap().terminal.screen().lines[0][0].text,
+            "session four"
+        );
+        assert!(t.ime.focus_handle(cx).is_focused(w));
+        assert!(t.title_bar.actions.borrow().is_empty());
+        assert!(t.panel.is_none());
+    });
+    v.simulate_input("x");
+    assert!(matches!(d_in.try_recv(),Ok(Input::Data(bytes)) if bytes==b"x"));
+    v.simulate_keystrokes("cmd-3");
+    v.simulate_input("b");
+    assert!(matches!(b_in.try_recv(),Ok(Input::Data(bytes)) if bytes==b"b"));
+    assert!(a_in.is_empty() && c_in.is_empty());
+    v.simulate_keystrokes("cmd-2");
+    v.update(|w, cx| assert!(active_tab(w, cx) == d));
+
+    // Move a background tab across its namesake and onto the far right
+    // of the last title. The close control underneath must not activate.
+    let slots = tab_bounds(&mut v);
+    let last = slots.last().unwrap();
+    let end = point(px(last.x + last.w - 7.), px(28.));
+    v.simulate_mouse_down(
+        point(px(slots[0].x + 15.), px(30.)),
+        left,
+        Default::default(),
+    );
+    v.simulate_mouse_move(end, left, Default::default());
+    v.simulate_mouse_up(end, left, Default::default());
+    assert_eq!(tab_order(&mut v), [4, 2, 3, 1]);
+    v.update(|w, cx| {
+        assert!(active_tab(w, cx) == d);
+        let t = d.read(cx);
+        assert_eq!((t.header[0].ordinal, t.header[3].ordinal), (2, 1));
+        assert!(t.header[3].busy && t.panel.is_none());
+        assert!(a.read(cx).live && c.read(cx).live);
+    });
+    let slots = tab_bounds(&mut v);
+    click(&mut v, slots[1].x + slots[1].w - 12., 28.);
+    v.update(|w, cx| {
+        assert!(active_tab(w, cx) == b);
+        assert_eq!(b.read(cx).panel, Some(Panel::End));
+    });
+}
+
+#[gpui::test]
+fn tab_drag_cancel_and_click_never_send_input_or_move_the_window(cx: &mut TestAppContext) {
+    let (a, mut v) = workspace(cx);
+    let (_a_out, a_in) = connect_mock(&mut v, &a, "one.test");
+    v.simulate_keystrokes("cmd-t");
+    let b = v.update(|w, cx| active_tab(w, cx));
+    let (_b_out, b_in) = connect_mock(&mut v, &b, "two.test");
+    let slots = tab_bounds(&mut v);
+    let start = point(px(slots[0].x + 23.), px(26.));
+    let target = point(px(slots[1].x + slots[1].w - 10.), px(26.));
+    let left = MouseButton::Left;
+    for cancel in ["escape", "outside", "return"] {
+        v.simulate_mouse_down(start, left, Default::default());
+        v.simulate_mouse_move(target, left, Default::default());
+        let end = match cancel {
+            "escape" => {
+                v.simulate_keystrokes("escape");
+                target
+            }
+            "outside" => point(px(600.), px(200.)),
+            _ => start,
+        };
+        v.simulate_mouse_up(end, left, Default::default());
+        v.update(|w, cx| {
+            assert!(active_tab(w, cx) == b);
+            let t = b.read(cx);
+            assert!(t.panel.is_none() && !t.tab_strip.dragging());
+            assert!(t.title_bar.actions.borrow().is_empty());
+        });
+        assert_eq!(tab_order(&mut v), [1, 2]);
+    }
+    assert!(a_in.is_empty() && b_in.is_empty());
+    let near = start + point(px(1.), px(1.));
+    v.simulate_mouse_down(start, left, Default::default());
+    v.simulate_mouse_move(near, left, Default::default());
+    v.simulate_mouse_up(near, left, Default::default());
+    v.update(|w, cx| assert!(active_tab(w, cx) == a));
+    // Fast cross-tab drag, with all move events coalesced.
+    v.simulate_mouse_down(start, left, Default::default());
+    v.simulate_mouse_up(target, left, Default::default());
+    assert_eq!(tab_order(&mut v), [2, 1]);
+}
+
+#[gpui::test]
+fn tab_drag_scrolls_overflow_without_switching_or_leaving_a_timer(cx: &mut TestAppContext) {
+    let (_, mut v) = workspace(cx);
+    v.simulate_resize(size(px(880.), px(580.)));
+    for _ in 0..7 {
+        v.simulate_keystrokes("cmd-t");
+    }
+    let active = v.update(|w, cx| active_tab(w, cx));
+    let slots = tab_bounds(&mut v);
+    assert!((3..8).contains(&slots.len()));
+    let start = point(px(slots.last().unwrap().x + 12.), px(27.));
+    let left = MouseButton::Left;
+    let arrow = point(px(slots[0].x - 12.), px(27.));
+    v.simulate_mouse_down(start, left, Default::default());
+    v.simulate_mouse_move(arrow, left, Default::default());
+    for _ in 0..9 {
+        cx.executor().advance_clock(Duration::from_millis(400));
+        v.run_until_parked();
+    }
+    v.update(|w, cx| {
+        assert!(active_tab(w, cx) == active);
+        assert_eq!(active.read(cx).tab_strip.first, Some(0));
+    });
+    let first = point(px(slots[0].x + 5.), px(27.));
+    v.simulate_mouse_move(first, left, Default::default());
+    v.simulate_mouse_up(first, left, Default::default());
+    cx.executor().advance_clock(Duration::from_secs(1));
+    v.run_until_parked();
+    assert_eq!(tab_order(&mut v), [8, 1, 2, 3, 4, 5, 6, 7]);
+    v.update(|w, cx| {
+        assert!(active_tab(w, cx) == active);
+        assert_eq!(active.read(cx).tab_strip.first, None);
+    });
+    let last = tab_bounds(&mut v).pop().unwrap();
+    let right_arrow = point(px(last.x + last.w + 15.), px(28.));
+    v.simulate_mouse_down(first, left, Default::default());
+    v.simulate_mouse_move(right_arrow, left, Default::default());
+    for _ in 0..2 {
+        cx.executor().advance_clock(Duration::from_millis(400));
+        v.run_until_parked();
+    }
+    v.update(|_, cx| assert!(active.read(cx).tab_strip.first.is_some_and(|i| i > 0)));
+    v.simulate_keystrokes("escape");
+    v.simulate_mouse_up(right_arrow, left, Default::default());
+    cx.executor().advance_clock(Duration::from_secs(1));
+    v.run_until_parked();
+    v.update(|w, cx| {
+        assert!(active_tab(w, cx) == active);
+        assert_eq!(active.read(cx).panel, Some(Panel::Hosts));
+        assert_eq!(active.read(cx).tab_strip.first, None);
+    });
+    assert_eq!(tab_order(&mut v), [8, 1, 2, 3, 4, 5, 6, 7]);
+    click(&mut v, last.x + last.w + 15., 28.);
+    v.update(|w, cx| assert!(active_tab(w, cx) != active));
+}
+
+fn tab_context(v: &mut VisualTestContext, index: usize) -> f32 {
+    let x = tab_bounds(v)[index].x + 24.;
+    let pos = point(px(x), px(27.));
+    v.simulate_mouse_down(pos, MouseButton::Right, Default::default());
+    v.simulate_mouse_up(pos, MouseButton::Right, Default::default());
+    v.update(|w, cx| {
+        let tab = active_tab(w, cx);
+        let menu = tab.read(cx).tab_menu.as_ref().expect("tab menu");
+        assert!(menu.field.is_none());
+    });
+    x
+}
+
+fn tab_editor(v: &mut VisualTestContext, index: usize) -> f32 {
+    let x = tab_context(v, index);
+    click(v, x + 44., 71.);
+    v.update(|w, cx| {
+        let tab = active_tab(w, cx);
+        let field = tab
+            .read(cx)
+            .tab_menu
+            .as_ref()
+            .unwrap()
+            .field
+            .as_ref()
+            .expect("rename field");
+        assert!(field.focus_handle(cx).is_focused(w));
+    });
+    x
+}
+
+#[gpui::test]
+fn tab_rename_single_saved_host_is_local_and_clearable(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    let p = Profile::parse("compute.test", "22", "guest", "").unwrap();
+    v.update(|_, cx| {
+        let db = tab.read(cx).store.as_ref().unwrap();
+        db.save_host(None, "dev", &p).unwrap();
+        cx.write_to_clipboard(ClipboardItem::new_string("训练 A".into()));
+    });
+    v.simulate_keystrokes("cmd-k");
+    click(&mut v, 800., 240.);
+    let mut request = attempt(&mut v);
+    request.events.try_send(Event::Connected).unwrap();
+    v.run_until_parked();
+    let x = tab_editor(&mut v, 0);
+    v.simulate_keystrokes("cmd-v");
+    click(&mut v, x + 260., 159.);
+    v.update(|w, cx| {
+        let t = tab.read(cx);
+        assert!(t.tab_menu.is_none() && t.live);
+        assert_eq!(t.header[0].title, "训练 A");
+        assert_eq!(t.session_name, "dev");
+        assert_eq!(t.store.as_ref().unwrap().hosts().unwrap()[0].name, "dev");
+        assert_eq!(t.store.as_ref().unwrap().recent().unwrap()[0].name, "dev");
+        assert!(t.ime.focus_handle(cx).is_focused(w));
+    });
+    assert!(request.input.is_empty());
+    tab_editor(&mut v, 0);
+    v.simulate_keystrokes("backspace enter");
+    v.update(|_, cx| {
+        let t = tab.read(cx);
+        assert!(t.tab_title.is_none());
+        assert_eq!(t.header[0].title, "dev");
+    });
+    v.simulate_input("x");
+    assert!(matches!(request.input.try_recv(), Ok(Input::Data(b)) if b == b"x"));
+}
+
+#[gpui::test]
+fn tab_rename_targets_background_session_through_output_and_drag(cx: &mut TestAppContext) {
+    let (a, mut v) = workspace(cx);
+    let (out, a_in) = connect_mock(&mut v, &a, "shared.test");
+    v.simulate_keystrokes("cmd-t");
+    let b = v.update(|w, cx| active_tab(w, cx));
+    let (_out, mut b_in) = connect_mock(&mut v, &b, "shared.test");
+    tab_editor(&mut v, 0);
+    out.try_send(Event::Data(b"background output".to_vec()))
+        .unwrap();
+    v.run_until_parked();
+    v.simulate_input("  日志监控  ");
+    v.simulate_keystrokes("enter");
+    v.update(|w, cx| {
+        assert!(active_tab(w, cx) == b);
+        let t = b.read(cx);
+        assert_eq!(t.header[0].title, "日志监控");
+        assert_eq!(t.header[1].title, "shared.test");
+        assert_eq!((t.header[0].ordinal, t.header[1].ordinal), (0, 0));
+        assert!(t.ime.focus_handle(cx).is_focused(w));
+        assert!(a.read(cx).live && t.live);
+    });
+    let slots = tab_bounds(&mut v);
+    let start = point(px(slots[0].x + 18.), px(28.));
+    let end = point(px(slots[1].x + slots[1].w - 8.), px(28.));
+    v.simulate_mouse_down(start, MouseButton::Left, Default::default());
+    v.simulate_mouse_move(end, MouseButton::Left, Default::default());
+    v.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    assert_eq!(tab_order(&mut v), [2, 1]);
+    v.update(|_, cx| assert_eq!(b.read(cx).header[1].title, "日志监控"));
+    v.simulate_input("y");
+    assert!(matches!(b_in.try_recv(), Ok(Input::Data(b)) if b == b"y"));
+    assert!(a_in.is_empty());
+    tab_editor(&mut v, 1);
+    v.simulate_keystrokes("backspace enter");
+    v.update(|_, cx| {
+        let tabs = &b.read(cx).header;
+        assert_eq!((tabs[0].ordinal, tabs[1].ordinal), (2, 1));
+    });
+}
+
+#[gpui::test]
+fn tab_rename_cancel_dismiss_and_restore_form(cx: &mut TestAppContext) {
+    let (a, mut v) = workspace(cx);
+    let (_out, input) = connect_mock(&mut v, &a, "lab.test");
+    tab_context(&mut v, 0);
+    v.simulate_keystrokes("escape");
+    tab_editor(&mut v, 0);
+    v.simulate_input("temporary");
+    v.simulate_keystrokes("escape");
+    tab_editor(&mut v, 0);
+    v.simulate_input("discard");
+    click(&mut v, 600., 350.);
+    v.update(|w, cx| {
+        let t = a.read(cx);
+        assert!(t.tab_menu.is_none() && t.tab_title.is_none() && t.live);
+        assert!(t.ime.focus_handle(cx).is_focused(w));
+    });
+    assert!(input.is_empty());
+    v.simulate_keystrokes("cmd-t cmd-n");
+    let b = v.update(|w, cx| active_tab(w, cx));
+    v.simulate_input("draft.test");
+    let x = tab_editor(&mut v, 0);
+    v.simulate_input("cancel");
+    click(&mut v, x + 195., 159.);
+    v.update(|w, cx| {
+        let t = b.read(cx);
+        assert!(t.tab_menu.is_none() && a.read(cx).tab_title.is_none());
+        assert_eq!(t.panel, Some(Panel::New));
+        assert!(t.fields[0].focus_handle(cx).is_focused(w));
+        assert_eq!(t.fields[0].read(cx).value(), "draft.test");
+    });
+}
+
+#[gpui::test]
+fn tab_rename_waits_for_ime_commit_and_clamps_editor_to_window(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+    let (a, mut v) = workspace(cx);
+    v.simulate_resize(size(px(880.), px(580.)));
+    let (_a_out, a_in) = connect_mock(&mut v, &a, "lab.test");
+    for _ in 0..3 {
+        v.simulate_keystrokes("cmd-t");
+    }
+    let last = v.update(|w, cx| active_tab(w, cx));
+    let (_out, input) = connect_mock(&mut v, &last, "terminal.test");
+    let slots = tab_bounds(&mut v);
+    let slot = slots.last().unwrap();
+    let x = slot.x + slot.w - 10.;
+    assert!(x > 880. - 308.);
+    // Retarget a visible menu via the right edge of another tab, over its ×.
+    tab_context(&mut v, 0);
+    terminal_click(&mut v, point(px(x), px(27.)), MouseButton::Right, 1);
+    click(&mut v, x.min(880. - 144. - 8.) + 50., 71.);
+    let field = v.update(|w, cx| {
+        let t = last.read(cx);
+        assert!(t.live && t.panel.is_none());
+        let field = t.tab_menu.as_ref().unwrap().field.clone().unwrap();
+        assert_eq!(field.read(cx).value(), "terminal.test");
+        field.update(cx, |f, cx| {
+            f.replace_and_mark_text_in_range(None, "rizhi", None, w, cx)
+        });
+        field
+    });
+    let save_x = 880. - 48.;
+    click(&mut v, save_x, 159.);
+    v.update(|w, cx| {
+        assert!(last.read(cx).tab_menu.is_some());
+        assert!(field.focus_handle(cx).is_focused(w));
+        field.update(cx, |f, cx| f.replace_text_in_range(None, "日志", w, cx));
+    });
+    click(&mut v, save_x, 159.);
+    v.update(|w, cx| {
+        assert!(active_tab(w, cx) == last);
+        assert_eq!(last.read(cx).info().title, "日志");
+        assert!(last.read(cx).tab_menu.is_none());
+        assert!(a.read(cx).tab_title.is_none());
+    });
+    assert!(a_in.is_empty() && input.is_empty());
+}
+
+fn clipboard_text(v: &mut VisualTestContext, text: &str) {
+    v.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned())));
+}
+
+#[gpui::test]
+fn multiline_paste_cmd_v_preserves_code_and_wraps_once(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    let (events, mut input) = connect_mock(&mut v, &tab, "editor.test");
+    events
+        .try_send(Event::Data(b"\x1b[?1049h\x1b[?2004h".to_vec()))
+        .unwrap();
+    v.run_until_parked();
+    clipboard_text(&mut v, "第一行\r\n\tsecond\r\n\r  final\n");
+    v.simulate_keystrokes("cmd-v");
+    v.update(|w, cx| {
+        let t = tab.read(cx);
+        assert!(t.panel.is_none() && t.ime.focus_handle(cx).is_focused(w));
+    });
+    assert!(matches!(input.try_recv(), Ok(Input::Data(b))
+        if b == "\x1b[200~第一行\n\tsecond\n\n  final\n\x1b[201~".as_bytes()));
+    assert!(input.is_empty());
+    for text in ["ok\n\x1b[201~", "one\0\ntwo", &"a\n".repeat(32769)] {
+        clipboard_text(&mut v, text);
+        v.simulate_keystrokes("cmd-v");
+        v.update(|_, cx| {
+            let t = tab.read(cx);
+            assert!(t.panel.is_none() && !t.notice.is_empty());
+        });
+        assert!(input.is_empty());
+    }
+}
+
+#[gpui::test]
+fn multiline_paste_plain_pty_waits_for_confirmation_and_freezes_clipboard(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    let (_events, mut input) = connect_mock(&mut v, &tab, "shell.test");
+    clipboard_text(&mut v, "first\r\n  第二行\n\nend");
+    v.simulate_keystrokes("cmd-v enter");
+    v.update(|_, cx| {
+        assert_eq!(
+            tab.read(cx).panel,
+            Some(Panel::Paste {
+                lines: 4,
+                trailing: false
+            })
+        )
+    });
+    assert!(
+        input.is_empty(),
+        "no partial send and bare Return cannot execute a paste"
+    );
+    clipboard_text(&mut v, "changed");
+    v.simulate_keystrokes("cmd-enter");
+    assert!(
+        matches!(input.try_recv(), Ok(Input::Data(b)) if b == "first\r  第二行\r\rend".as_bytes())
+    );
+    assert!(input.is_empty());
+    let pos = v.update(|w, cx| {
+        let t = tab.read(cx);
+        assert!(t.panel.is_none() && t.ime.focus_handle(cx).is_focused(w));
+        terminal_point(t.layout(w, t.now()), 2., 1)
+    });
+    clipboard_text(&mut v, "line with newline\r\n");
+    terminal_click(&mut v, pos, MouseButton::Right, 1);
+    v.update(|_, cx| {
+        assert_eq!(
+            tab.read(cx).panel,
+            Some(Panel::Paste {
+                lines: 1,
+                trailing: true
+            })
+        )
+    });
+    assert!(input.is_empty());
+    click(&mut v, 730., 423.);
+    assert!(matches!(input.try_recv(), Ok(Input::Data(b)) if b == b"line with newline\r"));
+    assert!(input.is_empty());
+}
+
+#[gpui::test]
+fn multiline_paste_cancel_switch_and_mode_changes_never_deliver_pending_input(
+    cx: &mut TestAppContext,
+) {
+    let (a, mut v) = workspace(cx);
+    let (out, a_in) = connect_mock(&mut v, &a, "shell.test");
+    clipboard_text(&mut v, "one\ntwo");
+    v.simulate_keystrokes("cmd-v escape");
+    v.update(|_, cx| {
+        let t = a.read(cx);
+        assert!(t.panel.is_none() && t.pipe.as_ref().unwrap().pending_paste.is_none());
+    });
+    v.simulate_keystrokes("cmd-v cmd-t");
+    let b = v.update(|w, cx| active_tab(w, cx));
+    let (_out, b_in) = connect_mock(&mut v, &b, "another.test");
+    v.simulate_keystrokes("cmd-1");
+    v.update(|w, cx| {
+        assert!(active_tab(w, cx) == a);
+        let t = a.read(cx);
+        assert!(t.panel.is_none() && t.pipe.as_ref().unwrap().pending_paste.is_none());
+    });
+    v.simulate_keystrokes("cmd-v");
+    out.try_send(Event::Data(b"\x1b[?2004h".to_vec())).unwrap();
+    v.run_until_parked();
+    v.simulate_keystrokes("cmd-enter");
+    v.update(|_, cx| {
+        let t = a.read(cx);
+        assert!(t.panel.is_none() && t.notice.contains("重新粘贴"));
+    });
+    assert!(a_in.is_empty() && b_in.is_empty());
+}
+
+#[gpui::test]
+fn multiline_paste_demo_is_inert_and_manual_copy_joins_soft_wraps(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    clipboard_text(&mut v, "echo 甲\r\n\necho 乙");
+    v.simulate_keystrokes("cmd-v");
+    v.update(|_, cx| {
+        assert_eq!(tab.read(cx).demo.input, "echo 甲\n\necho 乙");
+        tab.update(cx, |t, _| t.prefs.settings.copy_on_select = false);
+    });
+    let (events, _in) = connect_mock(&mut v, &tab, "copy.test");
+    let l = v.update(|w, cx| tab.read(cx).layout(w, 0.));
+    let wrapped = "a".repeat(l.cols as usize + 7);
+    events
+        .try_send(Event::Data(format!("{wrapped}\r\n\r\n  中文").into_bytes()))
+        .unwrap();
+    v.run_until_parked();
+    let start = terminal_point(l, 0.1, 0);
+    let end = terminal_point(l, 6.1, 3);
+    v.simulate_mouse_down(start, MouseButton::Left, Default::default());
+    v.simulate_mouse_move(end, MouseButton::Left, Default::default());
+    v.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    for key in ["cmd-c", "cmd-shift-c"] {
+        clipboard_text(&mut v, "old");
+        v.simulate_keystrokes(key);
+        assert_eq!(
+            test_clipboard(&mut v).unwrap(),
+            format!("{wrapped}\n\n  中文")
+        );
+    }
+}
+
+#[gpui::test]
+fn reconnect_click_and_return_reuse_the_tab_and_recheck_trust(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    let profile = Profile::parse("worker.test", "2222", "guest", "~/keys/demo").unwrap();
+    v.update(|_, cx| {
+        tab.update(cx, |t, cx| {
+            t.tab_title = Some("工作进度".into());
+            t.direct(profile.clone(), "计算节点".into(), cx);
+        })
+    });
+    let first = attempt(&mut v);
+    first.events.try_send(Event::Connected).unwrap();
+    first
+        .events
+        .try_send(Event::Data(b"old output".to_vec()))
+        .unwrap();
+    v.run_until_parked();
+    clipboard_text(&mut v, "first\nsecond");
+    v.simulate_keystrokes("cmd-v");
+    v.update(|_, cx| assert!(matches!(tab.read(cx).panel, Some(Panel::Paste { .. }))));
+    first
+        .events
+        .try_send(Event::Disconnected("连接中断".into()))
+        .unwrap();
+    v.run_until_parked();
+    v.update(|w, cx| {
+        let t = tab.read(cx);
+        assert!(t.panel.is_none() && t.pipe.is_none() && !t.live && !t.busy);
+        assert_eq!(t.header[0].state, TabState::Disconnected);
+        assert_eq!(t.info().title, "工作进度");
+        assert!(t.root.is_focused(w));
+        // Another tab pinned the host after the original once-only login.
+        t.store
+            .as_ref()
+            .unwrap()
+            .trust(&profile, "SHA256:fixture")
+            .unwrap();
+    });
+    assert!(first.events.is_closed());
+    v.simulate_keystrokes("cmd-v cmd-enter shift-enter");
+    v.update(|_, cx| {
+        assert!(cx.global::<Dials>().0.borrow().is_empty());
+        assert!(tab.read(cx).demo.input.is_empty());
+    });
+    click(&mut v, 755., 427.);
+    v.simulate_keystrokes("enter");
+    let retry = attempt(&mut v);
+    assert_eq!(retry.profile, profile);
+    assert_eq!(retry.pin.as_deref(), Some("SHA256:fixture"));
+    assert!(retry.login.password.is_none() && !retry.login.remember);
+    v.update(|w, cx| {
+        let t = tab.read(cx);
+        assert!(active_tab(w, cx) == tab && t.header.len() == 1);
+        assert_eq!(t.header[0].state, TabState::Connecting);
+        assert_eq!(t.session_name, "计算节点");
+    });
+    retry
+        .events
+        .try_send(Event::Disconnected("连接主机超时".into()))
+        .unwrap();
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let t = tab.read(cx);
+        assert_eq!(t.disconnected.as_deref(), Some("连接主机超时"));
+        assert!(t.panel.is_none() && t.pipe.is_none());
+    });
+    v.simulate_keystrokes("enter");
+    let mut last = attempt(&mut v);
+    assert_eq!(last.profile, profile);
+    last.events.try_send(Event::Connected).unwrap();
+    v.run_until_parked();
+    v.update(|w, cx| {
+        let t = tab.read(cx);
+        assert!(t.live && t.disconnected.is_none() && t.ime.focus_handle(cx).is_focused(w));
+        assert_eq!(t.header[0].state, TabState::Live);
+        assert_eq!(t.header[0].title, "工作进度");
+        assert_eq!(t.pipe.as_ref().unwrap().terminal.visible_text(), "");
+    });
+    v.simulate_input("ok");
+    let mut echo = Vec::new();
+    while let Ok(msg) = last.input.try_recv() {
+        let Input::Data(bytes) = msg else {
+            panic!("unexpected event after reconnect")
+        };
+        echo.extend_from_slice(&bytes);
+    }
+    assert_eq!(echo, b"ok");
+    assert!(last.input.is_empty());
+}
+
+#[gpui::test]
+fn reconnect_background_loss_and_close_do_not_touch_sibling(cx: &mut TestAppContext) {
+    let (a, mut v) = workspace(cx);
+    let (events, _input) = connect_mock(&mut v, &a, "lab.test");
+    v.simulate_keystrokes("cmd-t");
+    let b = v.update(|w, cx| active_tab(w, cx));
+    let (_b_events, mut b_input) = connect_mock(&mut v, &b, "lab.test");
+    drop(events); // Reader exited without a final event.
+    v.run_until_parked();
+    v.update(|w, cx| {
+        let t = b.read(cx);
+        assert!(active_tab(w, cx) == b && t.live && t.ime.focus_handle(cx).is_focused(w));
+        assert_eq!(t.header[0].state, TabState::Disconnected);
+        assert_eq!((t.header[0].ordinal, t.header[1].ordinal), (1, 2));
+    });
+    v.simulate_input("b");
+    assert!(matches!(b_input.try_recv(), Ok(Input::Data(b)) if b == b"b"));
+    v.simulate_keystrokes("cmd-1 cmd-k escape");
+    v.update(|w, cx| assert!(active_tab(w, cx) == a && a.read(cx).disconnected.is_some()));
+    click(&mut v, 629., 427.);
+    v.update(|w, cx| {
+        let t = b.read(cx);
+        assert!(active_tab(w, cx) == b && t.live && t.header.len() == 1);
+        assert_eq!(t.header[0].ordinal, 0);
+        assert!(cx.global::<Dials>().0.borrow().is_empty());
+    });
+    assert!(b_input.is_empty());
+}
+
+#[gpui::test]
+fn reconnect_cancel_auth_and_open_another_host_preserve_the_endpoint(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    let (events, _input) = connect_mock(&mut v, &tab, "alpha.test");
+    events
+        .try_send(Event::Disconnected("closed".into()))
+        .unwrap();
+    v.run_until_parked();
+    v.simulate_keystrokes("enter");
+    let retry = attempt(&mut v);
+    assert!(retry.pin.is_none());
+    retry
+        .events
+        .try_send(Event::Password {
+            key: false,
+            can_remember: false,
+            reason: "本次认证",
+        })
+        .unwrap();
+    v.run_until_parked();
+    v.simulate_input("draft-only");
+    v.simulate_keystrokes("escape");
+    assert!(retry.events.is_closed());
+    v.update(|_, cx| {
+        let t = tab.read(cx);
+        assert!(t.fields[4].read(cx).value().is_empty());
+        assert!(t.disconnected.is_some() && t.panel.is_none());
+    });
+    v.simulate_keystrokes("cmd-n");
+    v.update(|w, cx| {
+        let next = active_tab(w, cx);
+        assert!(next != tab && next.read(cx).header.len() == 2);
+        assert_eq!(next.read(cx).panel, Some(Panel::New));
+    });
+    v.simulate_keystrokes("cmd-w enter");
+    let next = attempt(&mut v);
+    assert_eq!(next.profile, retry.profile);
+    assert!(next.login.password.is_none() && !next.login.remember);
+    next.events.try_send(Event::Connected).unwrap();
+    v.run_until_parked();
+    click(&mut v, 1105., 26.);
+    v.update(|_, cx| assert_eq!(tab.read(cx).panel, Some(Panel::End)));
+    click(&mut v, 740., 414.);
+    v.update(|_, cx| {
+        let t = tab.read(cx);
+        assert!(!t.live && t.pipe.is_none() && t.disconnected.is_none());
+        assert_eq!(t.info().state, TabState::Demo);
+    });
+}
+
+#[gpui::test]
+fn reconnect_requires_trust_again_and_leaves_first_login_errors_intact(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    let profile = Profile::parse("fixture.test", "22", "guest", "").unwrap();
+    v.update(|_, cx| tab.update(cx, |t, cx| t.direct(profile, "Demo".into(), cx)));
+    let failed = attempt(&mut v);
+    failed
+        .events
+        .try_send(Event::Disconnected("认证失败".into()))
+        .unwrap();
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let t = tab.read(cx);
+        assert_eq!(t.panel, Some(Panel::Error));
+        assert!(t.disconnected.is_none());
+    });
+    v.simulate_keystrokes("escape");
+    let (events, _input) = connect_mock(&mut v, &tab, "fixture.test");
+    events
+        .try_send(Event::Disconnected("closed".into()))
+        .unwrap();
+    v.run_until_parked();
+    v.simulate_keystrokes("enter");
+    let mut next = attempt(&mut v);
+    next.events
+        .try_send(Event::HostKey {
+            algorithm: "ssh-ed25519".into(),
+            fingerprint: "SHA256:example".into(),
+        })
+        .unwrap();
+    v.run_until_parked();
+    v.simulate_keystrokes("enter");
+    v.update(|_, cx| assert_eq!(tab.read(cx).panel, Some(Panel::Verify)));
+    assert!(next.input.is_empty());
+    v.simulate_keystrokes("escape");
+    assert!(matches!(
+        next.input.try_recv(),
+        Ok(Input::Trust(Trust::Reject))
+    ));
+    v.update(|_, cx| {
+        let t = tab.read(cx);
+        assert!(t.pipe.is_none() && t.panel.is_none() && t.disconnected.is_some());
+    });
+}
+
+const SHELL_PROMPT: &[u8] = b"\r\n[guest@lab ~]$ ";
+
+fn proxy_tick(cx: &mut TestAppContext, v: &mut VisualTestContext) {
+    v.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(210));
+    v.run_until_parked();
+}
+
+fn proxy_start(input: &mut mpsc::Receiver<Input>, local: u16) -> u64 {
+    let Ok(Input::ShareProxy(id, port, 0)) = input.try_recv() else {
+        panic!("expected a proxy listener request")
+    };
+    assert_eq!(port, local);
+    id
+}
+
+fn proxy_line(input: &mut mpsc::Receiver<Input>, target: Option<u16>) -> u64 {
+    let Ok(Input::Data(cmd)) = input.try_recv() else {
+        panic!("expected a shell update")
+    };
+    let token = std::str::from_utf8(&cmd)
+        .unwrap()
+        .split("TideProxy;")
+        .nth(1)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        cmd,
+        crate::proxy_shell::command(token, target.map(|port| (port, "http")))
+    );
+    token
+}
+
+fn proxy_ack(events: &mpsc::Sender<Event>, token: u64, kind: &str) {
+    let mut marker = format!("\x1b]777;TideProxy;{token};{kind}\x07").into_bytes();
+    let mut tail = marker.split_off(12);
+    tail.extend_from_slice(SHELL_PROMPT);
+    events.try_send(Event::Data(marker)).unwrap();
+    events.try_send(Event::Data(tail)).unwrap();
+}
+
+#[gpui::test]
+fn share_proxy_offline_host_button_does_not_start_sharing(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    cx.update(|cx| cx.set_global(proxy_share::TestProbe(Err("unexpected proxy detection"))));
+    v.update(|_, cx| {
+        let profile = Profile::parse("lab.test", "22", "guest", "").unwrap();
+        tab.read(cx)
+            .store
+            .as_ref()
+            .unwrap()
+            .save_host(None, "lab", &profile)
+            .unwrap();
+    });
+    for x in [191., 219.] {
+        click(&mut v, x, 250.);
+        proxy_tick(cx, &mut v);
+        v.update(|w, cx| {
+            let t = tab.read(cx);
+            assert!(active_tab(w, cx) == tab);
+            assert_eq!(t.panel, Some(Panel::Hosts));
+            assert_eq!(t.hosts.len(), 1);
+            assert!(t.message.contains("共享本机代理"));
+            assert_eq!(t.share.badge(), ShareBadge::Off);
+            assert_eq!(t.forward_seq, 0);
+            assert!(cx.global::<Dials>().0.borrow().is_empty());
+        });
+        v.simulate_keystrokes("escape");
+        proxy_tick(cx, &mut v);
+        v.update(|w, cx| {
+            let t = tab.read(cx);
+            assert!(active_tab(w, cx) == tab && t.header.len() == 1);
+            assert!(t.panel.is_none() && !t.live && t.pipe.is_none());
+            assert_eq!(t.share.badge(), ShareBadge::Off);
+            assert!(t.share.notice().is_empty());
+            assert_eq!(t.forward_seq, 0);
+            assert!(cx.global::<Dials>().0.borrow().is_empty());
+        });
+    }
+}
+
+#[gpui::test]
+fn share_proxy_click_waits_for_a_shell_and_restores_after_leaving_vim(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    cx.update(|cx| cx.set_global(proxy_share::TestProbe(Ok((7890, "http")))));
+    let (events, mut input) = connect_mock(&mut v, &tab, "lab.test");
+    click(&mut v, 202., 250.);
+    proxy_tick(cx, &mut v);
+    v.update(|_, cx| assert_eq!(tab.read(cx).share.badge(), ShareBadge::Starting));
+    assert!(input.try_recv().is_err());
+    events.try_send(Event::Data(SHELL_PROMPT.to_vec())).unwrap();
+    proxy_tick(cx, &mut v);
+    let id = proxy_start(&mut input, 7890);
+    events.try_send(Event::ProxyForwarded(id, 44555)).unwrap();
+    proxy_tick(cx, &mut v);
+    let token = proxy_line(&mut input, Some(44555));
+    proxy_ack(&events, token, "on");
+    v.run_until_parked();
+    v.update(|_, cx| {
+        assert_eq!(tab.read(cx).share.badge(), ShareBadge::On);
+        assert_eq!(tab.read(cx).share.remote_port(), Some(44555));
+    });
+    events
+        .try_send(Event::Data(b"\x1b[?1049h$ ".to_vec()))
+        .unwrap();
+    v.run_until_parked();
+    click(&mut v, 202., 250.);
+    assert!(matches!(input.try_recv(), Ok(Input::StopForward(i)) if i==id));
+    events.try_send(Event::ForwardStopped(id, None)).unwrap();
+    proxy_tick(cx, &mut v);
+    assert!(input.try_recv().is_err());
+    events
+        .try_send(Event::Data(
+            [b"\x1b[?1049l".as_slice(), SHELL_PROMPT].concat(),
+        ))
+        .unwrap();
+    proxy_tick(cx, &mut v);
+    assert_eq!(proxy_line(&mut input, None), token);
+    proxy_ack(&events, token, "off");
+    v.run_until_parked();
+    v.update(|_, cx| assert_eq!(tab.read(cx).share.badge(), ShareBadge::Off));
+}
+
+#[gpui::test]
+fn share_proxy_manual_port_reconnect_and_sibling_isolation(cx: &mut TestAppContext) {
+    let (a, mut v) = workspace(cx);
+    cx.update(|cx| cx.set_global(proxy_share::TestProbe(Ok((7890, "http")))));
+    let (events, mut input) = connect_mock(&mut v, &a, "lab.test");
+    events.try_send(Event::Data(SHELL_PROMPT.to_vec())).unwrap();
+    v.run_until_parked();
+    click(&mut v, 82., 250.);
+    v.update(|_, cx| assert_eq!(a.read(cx).panel, Some(Panel::Share)));
+    click(&mut v, 676., 253.);
+    v.simulate_input("65536");
+    v.simulate_keystrokes("enter");
+    v.update(|_, cx| {
+        let t = a.read(cx);
+        assert_eq!(t.share.badge(), ShareBadge::Off);
+        assert!(t.share.form_error.contains("65535"));
+    });
+    v.simulate_keystrokes("cmd-a");
+    v.simulate_input("8345");
+    click(&mut v, 723., 528.);
+    proxy_tick(cx, &mut v);
+    let id = proxy_start(&mut input, 8345);
+    events.try_send(Event::ProxyForwarded(id, 41001)).unwrap();
+    proxy_tick(cx, &mut v);
+    let token = proxy_line(&mut input, Some(41001));
+    proxy_ack(&events, token, "on");
+    v.run_until_parked();
+    v.simulate_keystrokes("cmd-t");
+    let b = v.update(|w, cx| active_tab(w, cx));
+    let (b_events, mut b_input) = connect_mock(&mut v, &b, "lab.test");
+    b_events
+        .try_send(Event::Data(SHELL_PROMPT.to_vec()))
+        .unwrap();
+    events
+        .try_send(Event::Disconnected("closed".into()))
+        .unwrap();
+    proxy_tick(cx, &mut v);
+    v.update(|_, cx| assert_eq!(b.read(cx).share.badge(), ShareBadge::Off));
+    v.simulate_keystrokes("cmd-1 enter");
+    let mut retry = attempt(&mut v);
+    retry.events.try_send(Event::Connected).unwrap();
+    proxy_tick(cx, &mut v);
+    assert!(retry.input.try_recv().is_err());
+    retry
+        .events
+        .try_send(Event::Data(SHELL_PROMPT.to_vec()))
+        .unwrap();
+    proxy_tick(cx, &mut v);
+    let second = proxy_start(&mut retry.input, 8345);
+    assert_ne!(second, id);
+    retry
+        .events
+        .try_send(Event::ProxyForwarded(second, 41002))
+        .unwrap();
+    proxy_tick(cx, &mut v);
+    let next = proxy_line(&mut retry.input, Some(41002));
+    assert_ne!(token, next);
+    proxy_ack(&retry.events, next, "on");
+    v.run_until_parked();
+    assert!(b_input.try_recv().is_err());
+    v.update(|_, cx| assert_eq!(a.read(cx).share.badge(), ShareBadge::On));
+}
+
+#[gpui::test]
+fn share_proxy_cancellation_and_rejected_listener_do_not_touch_shell(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    cx.update(|cx| cx.set_global(proxy_share::TestProbe(Ok((7890, "http")))));
+    let (events, mut input) = connect_mock(&mut v, &tab, "lab.test");
+    events.try_send(Event::Data(SHELL_PROMPT.to_vec())).unwrap();
+    v.run_until_parked();
+    click(&mut v, 202., 250.);
+    proxy_tick(cx, &mut v);
+    let id = proxy_start(&mut input, 7890);
+    click(&mut v, 202., 250.);
+    assert!(matches!(input.try_recv(),Ok(Input::StopForward(i)) if i==id));
+    events.try_send(Event::ProxyForwarded(id, 41003)).unwrap();
+    events.try_send(Event::ForwardStopped(id, None)).unwrap();
+    proxy_tick(cx, &mut v);
+    assert!(input.try_recv().is_err());
+    click(&mut v, 202., 250.);
+    proxy_tick(cx, &mut v);
+    let next = proxy_start(&mut input, 7890);
+    events
+        .try_send(Event::ForwardStopped(next, Some("端口冲突".into())))
+        .unwrap();
+    proxy_tick(cx, &mut v);
+    assert!(input.try_recv().is_err());
+    v.update(|_, cx| {
+        assert_eq!(tab.read(cx).share.badge(), ShareBadge::Off);
+        assert!(tab.read(cx).share.notice().contains("冲突"));
+    });
+}
+
+#[gpui::test]
+fn share_proxy_never_injects_into_codex_or_an_edit_in_flight(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    cx.update(|cx| cx.set_global(proxy_share::TestProbe(Ok((7890, "http")))));
+    let (events, mut input) = connect_mock(&mut v, &tab, "lab.test");
+    events
+        .try_send(Event::Data(
+            b"\x1b]7501;state=idle:app=codex\x07$ ".to_vec(),
+        ))
+        .unwrap();
+    v.run_until_parked();
+    click(&mut v, 202., 250.);
+    proxy_tick(cx, &mut v);
+    assert!(input.try_recv().is_err());
+    events
+        .try_send(Event::Data(
+            b"\x1b]7501;state=clear\x07\r\nProgress 100% ".to_vec(),
+        ))
+        .unwrap();
+    proxy_tick(cx, &mut v);
+    assert!(input.try_recv().is_err());
+    events.try_send(Event::Data(SHELL_PROMPT.to_vec())).unwrap();
+    proxy_tick(cx, &mut v);
+    let id = proxy_start(&mut input, 7890);
+    v.simulate_input("x");
+    assert!(matches!(input.try_recv(), Ok(Input::Data(b)) if b==b"x"));
+    events.try_send(Event::ProxyForwarded(id, 41005)).unwrap();
+    proxy_tick(cx, &mut v);
+    assert!(matches!(input.try_recv(), Ok(Input::StopForward(i)) if i==id));
+    assert!(input.try_recv().is_err());
+}
+
+#[gpui::test]
+fn share_proxy_timeout_stops_listener_and_offers_restore(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    cx.update(|cx| cx.set_global(proxy_share::TestProbe(Ok((7890, "http")))));
+    let (events, mut input) = connect_mock(&mut v, &tab, "lab.test");
+    events.try_send(Event::Data(SHELL_PROMPT.to_vec())).unwrap();
+    v.run_until_parked();
+    click(&mut v, 202., 250.);
+    proxy_tick(cx, &mut v);
+    let id = proxy_start(&mut input, 7890);
+    events.try_send(Event::ProxyForwarded(id, 41006)).unwrap();
+    proxy_tick(cx, &mut v);
+    let token = proxy_line(&mut input, Some(41006));
+    proxy_ack(&events, token.wrapping_add(1), "on");
+    v.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(9));
+    v.run_until_parked();
+    assert!(matches!(input.try_recv(),Ok(Input::StopForward(i)) if i==id));
+    events.try_send(Event::ForwardStopped(id, None)).unwrap();
+    proxy_tick(cx, &mut v);
+    v.update(|_, cx| assert_eq!(tab.read(cx).share.badge(), ShareBadge::Recover));
+    click(&mut v, 202., 250.);
+    proxy_tick(cx, &mut v);
+    assert_eq!(proxy_line(&mut input, None), token);
+    proxy_ack(&events, token, "off");
+    v.run_until_parked();
+    v.update(|_, cx| assert_eq!(tab.read(cx).share.badge(), ShareBadge::Off));
+}
+
+#[gpui::test]
+fn share_proxy_explicit_logout_resets_choice_before_new_login(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    cx.update(|cx| cx.set_global(proxy_share::TestProbe(Ok((7890, "http")))));
+    let (_events, _input) = connect_mock(&mut v, &tab, "lab.test");
+    click(&mut v, 202., 250.);
+    v.update(|w, cx| {
+        tab.update(cx, |t, cx| {
+            assert_eq!(t.share.badge(), ShareBadge::Starting);
+            t.act(Act::Disconnect, w, cx);
+            t.act(Act::End, w, cx);
+            assert_eq!(t.share.badge(), ShareBadge::Off);
+        })
+    });
+    let (other, mut other_input) = connect_mock(&mut v, &tab, "other.example");
+    other.try_send(Event::Data(SHELL_PROMPT.to_vec())).unwrap();
+    proxy_tick(cx, &mut v);
+    assert!(other_input.try_recv().is_err());
+}
+
+#[gpui::test]
+fn share_proxy_failed_detection_offers_manual_socks_port(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    cx.update(|cx| cx.set_global(proxy_share::TestProbe(Err("代理未运行"))));
+    let (events, mut input) = connect_mock(&mut v, &tab, "lab.test");
+    events.try_send(Event::Data(SHELL_PROMPT.to_vec())).unwrap();
+    v.run_until_parked();
+    click(&mut v, 202., 250.);
+    proxy_tick(cx, &mut v);
+    v.update(|_, cx| {
+        assert_eq!(tab.read(cx).panel, Some(Panel::Share));
+        assert_eq!(tab.read(cx).share.badge(), ShareBadge::Off);
+        assert!(tab.read(cx).share.notice().contains("未运行"));
+    });
+    assert!(input.try_recv().is_err());
+    cx.update(|cx| cx.set_global(proxy_share::TestProbe(Ok((7890, "socks5h")))));
+    v.simulate_input("1081");
+    v.simulate_keystrokes("enter");
+    proxy_tick(cx, &mut v);
+    let id = proxy_start(&mut input, 1081);
+    events.try_send(Event::ProxyForwarded(id, 41007)).unwrap();
+    proxy_tick(cx, &mut v);
+    let Ok(Input::Data(cmd)) = input.try_recv() else {
+        panic!("expected a SOCKS5 proxy update");
+    };
+    assert!(
+        std::str::from_utf8(&cmd)
+            .unwrap()
+            .contains("socks5h://127.0.0.1:41007")
+    );
+}
+
+#[gpui::test]
+fn share_proxy_home_draft_saved_without_dialing_and_used_only_on_demand(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    cx.update(|cx| cx.set_global(proxy_share::TestProbe(Ok((7890, "http")))));
+    click(&mut v, 160., 250.);
+    v.update(|_, cx| {
+        let t = tab.read(cx);
+        assert_eq!(t.panel, Some(Panel::Share));
+        assert!(!t.share.form.manual);
+    });
+    click(&mut v, 680., 253.);
+    v.simulate_input("1086");
+    v.simulate_keystrokes("tab");
+    v.simulate_input("70000");
+    v.simulate_keystrokes("enter");
+    v.update(|_, cx| {
+        let t = tab.read(cx);
+        assert!(t.share.form_error.contains("远端"));
+        assert_eq!(t.forward_seq, 0);
+    });
+    v.simulate_keystrokes("cmd-a");
+    v.simulate_input("28123");
+    click(&mut v, 740., 355.);
+    click(&mut v, 723., 528.);
+    v.update(|_, cx| {
+        let t = tab.read(cx);
+        assert_eq!(t.panel, None);
+        assert_eq!(t.share.badge(), ShareBadge::Off);
+        assert_eq!(t.forward_seq, 0);
+        assert!(cx.global::<Dials>().0.borrow().is_empty());
+    });
+    click(&mut v, 160., 250.);
+    v.update(|_, cx| {
+        let t = tab.read(cx);
+        assert_eq!(t.share.form.protocol, ProxyProtocol::Socks5);
+        assert_eq!(t.fields[10].read(cx).value(), "1086");
+        assert_eq!(t.fields[11].read(cx).value(), "28123");
+    });
+    // An unsaved protocol change must not affect the next connection.
+    click(&mut v, 640., 355.);
+    v.simulate_keystrokes("escape");
+    let profile = Profile::parse("lab.test", "22", "guest", "").unwrap();
+    v.update(|_, cx| tab.update(cx, |t, cx| t.direct(profile, "开发机".into(), cx)));
+    let mut conn = attempt(&mut v);
+    conn.events.try_send(Event::Connected).unwrap();
+    conn.events
+        .try_send(Event::Data(SHELL_PROMPT.to_vec()))
+        .unwrap();
+    proxy_tick(cx, &mut v);
+    assert!(conn.input.try_recv().is_err());
+    click(&mut v, 202., 250.);
+    proxy_tick(cx, &mut v);
+    let Ok(Input::ShareProxy(id, 1086, 28123)) = conn.input.try_recv() else {
+        panic!("first connection must honor both manual ports")
+    };
+    conn.events
+        .try_send(Event::ProxyForwarded(id, 28123))
+        .unwrap();
+    proxy_tick(cx, &mut v);
+    let Ok(Input::Data(line)) = conn.input.try_recv() else {
+        panic!("expected shell update")
+    };
+    assert!(
+        std::str::from_utf8(&line)
+            .unwrap()
+            .contains("socks5h://127.0.0.1:28123")
+    );
+    conn.events
+        .try_send(Event::Disconnected("closed".into()))
+        .unwrap();
+    v.run_until_parked();
+    v.simulate_keystrokes("enter");
+    let mut retry = attempt(&mut v);
+    retry.events.try_send(Event::Connected).unwrap();
+    retry
+        .events
+        .try_send(Event::Data(SHELL_PROMPT.to_vec()))
+        .unwrap();
+    proxy_tick(cx, &mut v);
+    assert!(matches!(retry.input.try_recv(),Ok(Input::ShareProxy(next,1086,28123)) if next != id));
+}
+
+#[gpui::test]
+fn share_proxy_save_only_and_edit_restore_before_returning_to_auto(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    cx.update(|cx| cx.set_global(proxy_share::TestProbe(Ok((7800, "socks5h")))));
+    let (events, mut input) = connect_mock(&mut v, &tab, "lab.test");
+    events.try_send(Event::Data(SHELL_PROMPT.to_vec())).unwrap();
+    v.run_until_parked();
+    click(&mut v, 160., 250.);
+    click(&mut v, 680., 253.);
+    v.simulate_input("7891");
+    click(&mut v, 640., 355.);
+    click(&mut v, 605., 528.);
+    proxy_tick(cx, &mut v);
+    assert!(input.try_recv().is_err());
+    v.update(|_, cx| assert_eq!(tab.read(cx).share.badge(), ShareBadge::Off));
+    click(&mut v, 202., 250.);
+    proxy_tick(cx, &mut v);
+    let id = proxy_start(&mut input, 7891);
+    events.try_send(Event::ProxyForwarded(id, 40405)).unwrap();
+    proxy_tick(cx, &mut v);
+    let token = proxy_line(&mut input, Some(40405));
+    proxy_ack(&events, token, "on");
+    v.run_until_parked();
+    click(&mut v, 160., 250.);
+    click(&mut v, 398., 481.);
+    assert!(matches!(input.try_recv(),Ok(Input::StopForward(i)) if i==id));
+    events.try_send(Event::ForwardStopped(id, None)).unwrap();
+    proxy_tick(cx, &mut v);
+    assert_eq!(proxy_line(&mut input, None), token);
+    v.update(|_, cx| assert_eq!(tab.read(cx).share.badge(), ShareBadge::Stopping));
+    proxy_ack(&events, token, "off");
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let t = tab.read(cx);
+        assert_eq!(t.panel, Some(Panel::Share));
+        assert_eq!(t.share.badge(), ShareBadge::Off);
+        assert!(t.share.form.manual);
+    });
+    click(&mut v, 450., 253.);
+    click(&mut v, 723., 528.);
+    proxy_tick(cx, &mut v);
+    assert_ne!(proxy_start(&mut input, 7800), id);
+}
+
+#[gpui::test]
+fn share_proxy_manual_conflict_keeps_both_fields_and_never_sets_shell(cx: &mut TestAppContext) {
+    let (tab, mut v) = workspace(cx);
+    cx.update(|cx| cx.set_global(proxy_share::TestProbe(Ok((7890, "http")))));
+    let (events, mut input) = connect_mock(&mut v, &tab, "lab.test");
+    events.try_send(Event::Data(SHELL_PROMPT.to_vec())).unwrap();
+    v.run_until_parked();
+    click(&mut v, 160., 250.);
+    click(&mut v, 680., 253.);
+    v.simulate_input("8010");
+    v.simulate_keystrokes("tab");
+    v.simulate_input("28010");
+    click(&mut v, 723., 528.);
+    proxy_tick(cx, &mut v);
+    let Ok(Input::ShareProxy(id, 8010, 28010)) = input.try_recv() else {
+        panic!("fixed port expected")
+    };
+    events
+        .try_send(Event::ForwardStopped(id, Some("端口已被占用".into())))
+        .unwrap();
+    proxy_tick(cx, &mut v);
+    v.update(|_, cx| {
+        let t = tab.read(cx);
+        assert_eq!(t.panel, Some(Panel::Share));
+        assert_eq!(t.share.badge(), ShareBadge::Off);
+        assert!(t.share.notice().contains("占用"));
+        assert!(t.share.form.manual);
+        assert_eq!(t.fields[10].read(cx).value(), "8010");
+        assert_eq!(t.fields[11].read(cx).value(), "28010");
+    });
+    assert!(input.try_recv().is_err());
+}
+
+#[gpui::test]
+fn share_proxy_keeps_settling_during_sftp_progress(cx: &mut TestAppContext) {
+    use crate::files::Update;
+    let (tab, mut v) = workspace(cx);
+    cx.update(|cx| cx.set_global(proxy_share::TestProbe(Ok((7890, "http")))));
+    let (events, mut input) = connect_mock(&mut v, &tab, "lab.test");
+    events.try_send(Event::Data(SHELL_PROMPT.to_vec())).unwrap();
+    v.run_until_parked();
+    v.update(|_, cx| {
+        tab.update(cx, |t, _| {
+            t.file_request(Operation::Download {
+                remote: "/work/sample.txt".into(),
+                local: "/tmp/sample.txt".into(),
+            });
+        });
+    });
+    assert!(matches!(input.try_recv(), Ok(Input::Files(_))));
+
+    // Transfer events arrive more frequently than the 180 ms quiet period.
+    // The progress indicator and both phases of the toggle must still advance.
+    let progress = |v: &mut VisualTestContext, done| {
+        v.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(70));
+        events
+            .try_send(Event::Files(Update::Progress(done, Some(12))))
+            .unwrap();
+        v.run_until_parked();
+        v.update(|_, cx| assert_eq!(tab.read(cx).files.progress, Some((done, Some(12)))));
+    };
+    click(&mut v, 202., 250.);
+    for done in 1..=3 {
+        progress(&mut v, done);
+    }
+    let id = proxy_start(&mut input, 7890);
+    events.try_send(Event::ProxyForwarded(id, 44123)).unwrap();
+    progress(&mut v, 4);
+    // A real terminal update, unlike SFTP progress, must reset the timer.
+    events.try_send(Event::Data(SHELL_PROMPT.to_vec())).unwrap();
+    progress(&mut v, 5);
+    progress(&mut v, 6);
+    assert!(input.is_empty());
+    progress(&mut v, 7);
+    let token = proxy_line(&mut input, Some(44123));
+    proxy_ack(&events, token, "on");
+    v.run_until_parked();
+    click(&mut v, 202., 250.);
+    assert!(matches!(input.try_recv(), Ok(Input::StopForward(i)) if i == id));
+    events.try_send(Event::ForwardStopped(id, None)).unwrap();
+    for done in 8..=10 {
+        progress(&mut v, done);
+    }
+    assert_eq!(proxy_line(&mut input, None), token);
+    proxy_ack(&events, token, "off");
+    v.run_until_parked();
+    v.update(|_, cx| assert_eq!(tab.read(cx).share.badge(), ShareBadge::Off));
+    assert!(input.is_empty());
 }

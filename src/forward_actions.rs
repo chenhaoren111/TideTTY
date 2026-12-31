@@ -66,10 +66,10 @@ impl Tide {
         }
         if !self.live {
             if action == F::PickHost {
-                self.forward_after_login = true;
-                self.picking_host = true;
-                self.page = 0;
-                self.host_list("连接后将打开端口转发，规则需手动启动", cx);
+                if self.disconnected.is_some() {
+                    self.show(None, cx);
+                }
+                self.launch(Start::PickForwardHost, false, cx);
             }
             return;
         }
@@ -217,6 +217,10 @@ impl Tide {
             return;
         };
         let spec = self.forwards.rows[index].spec.clone();
+        if spec.kind == ForwardKind::Remote && self.share.remote_port() == Some(spec.port) {
+            self.forwards.error = "远端端口已被共享本机代理占用".into();
+            return;
+        }
         if self.forwards.rows.iter().any(|r| {
             r.status != Status::Off
                 && r.spec.port == spec.port

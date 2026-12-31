@@ -13,6 +13,8 @@ mod forward_view;
 pub use forward_view::{ForwardAction, ForwardList, ForwardRow, ForwardStatus};
 #[path = "preferences_ui.rs"]
 mod preferences_ui;
+#[path = "share_ui.rs"]
+mod share_ui;
 pub use file_panel::file_panel;
 pub use preferences_ui::{Section, Setting};
 pub const BASE: u32 = 0x11151f;
@@ -35,7 +37,7 @@ const PAD_X: f32 = 15.;
 const STRIP_HEIGHT: f32 = 40.;
 pub const HEAD: f32 = GAP * 2. + STRIP_HEIGHT;
 pub const FOOT: f32 = GAP + 32.;
-pub const HINTS: [&str; 10] = [
+pub const HINTS: [&str; 12] = [
     "主机名或 IP 地址",
     "22",
     "登录用户名",
@@ -46,7 +48,31 @@ pub const HINTS: [&str; 10] = [
     "例如 8888",
     "目标主机或 IP",
     "例如 8888",
+    "例如 7890",
+    "留空自动分配",
 ];
+const LINK: &str = "M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7";
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShareBadge {
+    #[default]
+    Off,
+    Starting,
+    On,
+    Stopping,
+    Recover,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProxyProtocol {
+    #[default]
+    Auto,
+    Http,
+    Socks5,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShareForm {
+    pub manual: bool,
+    pub protocol: ProxyProtocol,
+}
 const SHELL: &str = "M5 6l6 6-6 6M13 18h7";
 const PLUS: &str = "M12 5v14M5 12h14";
 const CLOSE: &str = "M6 6l12 12M18 6L6 18";
@@ -64,6 +90,13 @@ const SERVER: &str = "M4 4h16v6H4zM4 14h16v6H4zM8 7h.1M8 17h.1";
 const SHIELD: &str = "M12 2L4 5v6c0 5 4 9 8 11 4-2 8-6 8-11V5zM8 12l3 3 5-6";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    ShareOptions,
+    ShareHosts,
+    ManualShare(bool),
+    ShareProtocol(ProxyProtocol),
+    SaveShare,
+    EditShare,
+    ToggleShare,
     Forward(ForwardAction),
     Files(crate::files::FileAction),
     TitleBar,
@@ -73,6 +106,8 @@ pub enum Action {
     NewTab,
     SelectTab(u64),
     CloseTab(u64),
+    CloseDisconnected,
+    Reconnect,
     Hosts,
     AddHost,
     EditHost(i64),
@@ -104,7 +139,9 @@ pub enum Action {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
+    Share,
     Preview,
+    Paste { lines: usize, trailing: bool },
     Forwards,
     FilePath,
     New,
@@ -154,6 +191,7 @@ pub enum Shape {
         mono: bool,
         bold: bool,
         terminal: bool,
+        centered: bool,
     },
     Vector {
         view: &'static str,
@@ -236,6 +274,7 @@ impl Scene {
                 mono,
                 bold,
                 terminal: false,
+                centered: false,
             },
         );
     }
@@ -256,6 +295,7 @@ impl Scene {
                 mono: true,
                 bold,
                 terminal: true,
+                centered: false,
             },
         )
     }
@@ -415,6 +455,7 @@ pub enum TabState {
     Waiting,
     Connecting,
     Live,
+    Disconnected,
     Failed,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -438,11 +479,14 @@ impl TabInfo {
 }
 
 // Called when the strip changes, never per frame or per block of output.
-// Count full titles, including off-screen tabs, before any width truncation.
+// Number duplicates by creation id, so swapping identical titles does not
+// silently swap their identities. The separate shortcut index follows position.
 pub fn number_tabs(tabs: &mut [TabInfo]) {
     use std::collections::{HashMap, hash_map::Entry};
+    let mut ordered: Vec<_> = tabs.iter_mut().collect();
+    ordered.sort_unstable_by_key(|tab| tab.id);
     let mut groups = HashMap::new();
-    for TabInfo { title, ordinal, .. } in tabs {
+    for TabInfo { title, ordinal, .. } in ordered {
         *ordinal = 0;
         match groups.entry(title.as_str()) {
             Entry::Vacant(group) => {
@@ -458,12 +502,15 @@ pub fn number_tabs(tabs: &mut [TabInfo]) {
     }
 }
 pub struct Chrome<'a> {
+    pub share: ShareBadge,
     /// Only the standalone SVG exporter samples the moving glint in software.
     /// A window hands the path to its compositor once.
     pub preview_phase: Option<f32>,
     pub forwards: usize,
     pub tabs: &'a [TabInfo],
     pub active_tab: u64,
+    /// A drag may temporarily scroll away from the active tab.
+    pub first_tab: Option<usize>,
     pub recent: &'a [Recent],
     pub remote: Option<&'a Profile>,
     pub notice: &'a str,
@@ -513,7 +560,8 @@ fn tab_label(title: &str, ordinal: usize, cells: usize) -> String {
 }
 
 pub const TAB_RADIUS: f32 = 7.;
-const TAB_GAP: f32 = 5.;
+pub const TAB_GAP: f32 = 5.;
+pub const TAB_ARROW: f32 = 30.;
 const TAB_RIGHT: f32 = 38.; // Status, close button and their padding.
 
 fn tab_mix(from: u32, to: u32, amount: f32) -> u32 {
@@ -581,7 +629,7 @@ fn tab_glint(s: &mut Scene, r: Rect, phase: f32, border: u32, accent: u32) {
 fn tab_bar(s: &mut Scene, mut x: f32, right: f32, m: &Chrome<'_>, motion: bool) {
     const MIN_STEP: f32 = 112.;
     const MAX_STEP: f32 = 192.;
-    const ARROW: f32 = 30.;
+    const ARROW: f32 = TAB_ARROW;
     let tabs = m.tabs;
     if tabs.is_empty() {
         // Standalone previews can render a title without a live tab entity.
@@ -608,7 +656,10 @@ fn tab_bar(s: &mut Scene, mut x: f32, right: f32, m: &Chrome<'_>, motion: bool) 
         let overflow = tabs.len() as f32 * MIN_STEP > room;
         let space = room - if overflow { 2. * ARROW } else { 0. };
         let count = tabs.len().min(((space / MIN_STEP) as usize).max(1));
-        let first = active.saturating_sub(count / 2).min(tabs.len() - count);
+        let first = m
+            .first_tab
+            .unwrap_or_else(|| active.saturating_sub(count / 2))
+            .min(tabs.len() - count);
         let last = first + count;
         let limit = (space / count as f32).floor().min(MAX_STEP);
         let arrow = |s: &mut Scene, x, path, target: Option<&TabInfo>| {
@@ -730,13 +781,16 @@ fn tab_bar(s: &mut Scene, mut x: f32, right: f32, m: &Chrome<'_>, motion: bool) 
                 selected,
             );
             let dot = match tab.state {
-                TabState::Demo | TabState::Waiting => AMBER,
+                TabState::Demo | TabState::Waiting | TabState::Disconnected => AMBER,
                 TabState::Draft => DIM,
                 TabState::Connecting => BLUE,
                 TabState::Live => MINT,
                 TabState::Failed => RED,
             };
             s.dot(x + w - 34., 25., 6., dot);
+            if tab.state == TabState::Disconnected {
+                s.raw_block(rect(x + w - 32.5, 26.5, 3., 3.), 1.5, fill);
+            }
             s.icon(
                 x + w - 21.,
                 20.,
@@ -774,6 +828,34 @@ pub fn frame(l: Layout, m: Chrome<'_>) -> Scene {
     s.surface(strip, 14., 0x161b27);
     s.icon(t + 18., 18., 20., DRAWER, QUIET);
     s.hit(rect(t + 12., 12., 32., 32.), Action::Drawer);
+    // Use the same space for tab titles across a disconnect and a retry.
+    if active
+        && let Some(tab) = m.tabs.iter().find(|tab| tab.id == m.active_tab)
+        && let Some((label, tint)) = match tab.state {
+            TabState::Disconnected => Some(("已断开", AMBER)),
+            TabState::Connecting => Some(("连接中", BLUE)),
+            TabState::Waiting => Some(("等待认证", AMBER)),
+            _ => None,
+        }
+    {
+        tab_bar(
+            &mut s,
+            strip.x + 48.,
+            file_panel::toolbar_start(w),
+            &m,
+            l.settings.motion,
+        );
+        s.dot(w - 87., 25., 6., tint);
+        s.text(
+            rect(w - 73., 17., 60., 22.),
+            label,
+            13.,
+            QUIET,
+            false,
+            false,
+        );
+        return s;
+    }
     file_panel::toggle(&mut s, l, &m);
     s.icon(w - 87., 19., 18., COPY, QUIET);
     s.hit(rect(w - 96., 12., 36., 32.), Action::Copy);
@@ -847,6 +929,90 @@ pub fn frame(l: Layout, m: Chrome<'_>) -> Scene {
     s
 }
 
+/// A tab-local landing page. No terminal input hitbox or modal scrim.
+pub fn reconnect(s: &mut Scene, l: Layout, name: &str, address: &str, reason: &str) {
+    let bounds = l.content_bounds();
+    let center = (bounds.x + bounds.w * 0.5).round();
+    let name = tab_caption(name, 38);
+    let address = tab_caption(address, 54);
+    let label_width = (width(&name) as f32 * 10.).max(width(&address) as f32 * 8.);
+    let left = (center - (label_width + 68.) * 0.5).round();
+    // Keep both fingerprints visible when a retry fails host verification.
+    let chars: Vec<_> = reason.chars().take(32 * 7).collect();
+    let rows = chars.len().div_ceil(32).clamp(1, 7);
+    let extra = (rows - 1) as f32 * 21.;
+    let y = (bounds.y + (bounds.h - 227. - extra) * 0.5).round();
+    s.surface(rect(left, y, 52., 52.), 14., SIDE);
+    s.icon(left + 11., y + 11., 30., SERVER, QUIET);
+    s.text(
+        rect(left + 68., y + 1., label_width, 25.),
+        name,
+        18.,
+        BRIGHT,
+        false,
+        true,
+    );
+    s.text(
+        rect(left + 68., y + 28., label_width, 21.),
+        address,
+        13.,
+        QUIET,
+        true,
+        false,
+    );
+
+    let centered = |s: &mut Scene, r, value: String, size, color, bold| {
+        s.add(
+            r,
+            Shape::Label {
+                value,
+                size,
+                color,
+                mono: false,
+                bold,
+                terminal: false,
+                centered: true,
+            },
+        );
+    };
+    let line = |dy, h| rect(center - 235., y + dy, 470., h);
+    centered(
+        s,
+        line(81., 24.),
+        "SSH 连接已断开".into(),
+        16.,
+        BRIGHT,
+        true,
+    );
+    for (i, chunk) in chars.chunks(32).take(rows).enumerate() {
+        centered(
+            s,
+            line(110. + i as f32 * 21., 21.),
+            chunk.iter().collect(),
+            13.,
+            QUIET,
+            false,
+        );
+    }
+    for (dx, label, action, key, key_width) in [
+        (-63., "关闭标签", Action::CloseDisconnected, "⌘ W", 42.),
+        (63., "重新连接", Action::Reconnect, "↵", 25.),
+    ] {
+        let x = center + dx;
+        s.btn(
+            x - 56.,
+            y + 157. + extra,
+            112.,
+            label,
+            action,
+            action == Action::Reconnect,
+        );
+        let r = rect(x - key_width * 0.5, y + 204. + extra, key_width, 22.);
+        s.surface(r, 5., SIDE);
+        centered(s, r, key.into(), 12., QUIET, true);
+    }
+}
+
 fn sidebar(s: &mut Scene, l: Layout, m: &Chrome<'_>) {
     let panel = l.sidebar();
     let x = panel.x - GAP * 0.5;
@@ -856,7 +1022,8 @@ fn sidebar(s: &mut Scene, l: Layout, m: &Chrome<'_>) {
     s.ui(x + 63., 74., "TideTTY", 23., BRIGHT, true);
     let hosts_y = 147.;
     let forward_y = hosts_y + 42.;
-    let recent_y = forward_y + 54.;
+    let share_y = forward_y + 42.;
+    let recent_y = share_y + 54.;
     let footer_y = h - 111.;
     s.ui(x + 24., hosts_y - 30., "工作区", 12., DIM, true);
     s.icon(x + 26., hosts_y + 10., 19., SERVER, QUIET);
@@ -883,6 +1050,38 @@ fn sidebar(s: &mut Scene, l: Layout, m: &Chrome<'_>) {
         rect(x + 14., forward_y, 214., 38.),
         Action::Forward(ForwardAction::Open),
     );
+    let y = share_y;
+    let tone = match m.share {
+        ShareBadge::Off => QUIET,
+        ShareBadge::On => MINT,
+        _ => AMBER,
+    };
+    s.icon(x + 26., y + 9., 20., LINK, tone);
+    s.ui(x + 55., y + 8., "共享本机代理", 14., FG, true);
+    s.ui(x + 146., y + 8., "配置", 12., MINT, false);
+    s.hit(rect(x + 14., y, 161., 38.), Action::ShareOptions);
+    if m.remote.is_none() && m.share == ShareBadge::Off {
+        s.ui(x + 181., y + 8., "选主机", 12., QUIET, false);
+        s.hit(rect(x + 176., y, 52., 38.), Action::ShareHosts);
+    } else {
+        let on = matches!(m.share, ShareBadge::On | ShareBadge::Starting);
+        s.block(
+            rect(x + 179., y + 9., 38., 21.),
+            10.5,
+            if m.share == ShareBadge::Off {
+                0x647289
+            } else {
+                tone
+            },
+        );
+        s.dot(
+            x + if on { 199. } else { 182. },
+            y + 12.,
+            15.,
+            if on { INK } else { 0xffffff },
+        );
+        s.hit(rect(x + 176., y, 52., 38.), Action::ToggleShare);
+    }
     if l.settings.show_recent {
         s.block(rect(x + 22., recent_y, 198., 1.), 0., RULE);
         s.ui(x + 24., recent_y + 15., "最近连接", 12., DIM, true);
@@ -896,9 +1095,10 @@ fn sidebar(s: &mut Scene, l: Layout, m: &Chrome<'_>) {
                 false,
             );
         }
+        let spacing = ((footer_y - recent_y - 45.) / 5.).clamp(27., 36.).floor();
         for (i, p) in m.recent.iter().enumerate() {
-            let y = recent_y + 43. + i as f32 * 36.;
-            if y + 34. > footer_y - 3. {
+            let y = recent_y + 42. + i as f32 * spacing;
+            if y + spacing > footer_y - 2. {
                 break;
             }
             let c = if Some(&p.profile) == m.remote {
@@ -915,9 +1115,9 @@ fn sidebar(s: &mut Scene, l: Layout, m: &Chrome<'_>) {
                 true,
                 false,
             );
-            s.hit(rect(x + 18., y, 178., 34.), Action::Recent(i));
+            s.hit(rect(x + 18., y, 178., spacing.min(34.)), Action::Recent(i));
             s.icon(x + 203., y + 10., 14., CLOSE, DIM);
-            s.hit(rect(x + 196., y, 28., 34.), Action::Forget(i));
+            s.hit(rect(x + 196., y, 28., spacing.min(34.)), Action::Forget(i));
         }
     }
     s.block(rect(x + 22., footer_y, 198., 1.), 0., RULE);
@@ -1000,41 +1200,72 @@ struct DemoRows {
     start: usize,
 }
 
-fn wrapped(source: usize, line: &Line, cols: usize, out: &mut Vec<(usize, Line)>) {
+// A scroll query follows exactly the same wrap rules without allocating spans.
+fn wrapped(
+    mut source: usize,
+    line: &Line,
+    cols: usize,
+    mut out: Option<&mut Vec<(usize, Line)>>,
+    prompt: bool,
+) -> usize {
     let mut n = 0;
+    let mut height = 1;
     let mut row = Line(vec![]);
     for (color, text) in &line.0 {
         for c in text.chars() {
-            let dw = demo::width(c.encode_utf8(&mut [0; 4]));
-            if n > 0 && n + dw > cols {
-                out.push((source, row));
-                row = Line(vec![]);
-                n = 0
+            let glyph = &mut [0; 4];
+            let text = if c == '\t' {
+                "    "
+            } else {
+                c.encode_utf8(glyph)
+            };
+            let dw = demo::width(text);
+            if c == '\n' || (n > 0 && n + dw > cols) {
+                if let Some(lines) = &mut out {
+                    lines.push((source, row));
+                    row = Line(vec![]);
+                }
+                height += 1;
+                n = 0;
+                if c == '\n' {
+                    source += 1;
+                    continue;
+                }
             }
-            if row.0.last().map(|r| r.0) != Some(*color) {
-                row.0.push((*color, String::new()));
+            if out.is_some() {
+                if row.0.last().map(|r| r.0) != Some(*color) {
+                    row.0.push((*color, String::new()));
+                }
+                row.0.last_mut().unwrap().1.push_str(text);
             }
-            row.0.last_mut().unwrap().1.push(c);
             n += dw;
         }
     }
-    out.push((source, row));
+    // A full prompt wraps its cursor, never into the gutter or a new logical line.
+    let extra = prompt && n == cols;
+    if let Some(lines) = out {
+        lines.push((source, row));
+        if extra {
+            lines.push((source, Line(Vec::new())));
+        }
+    }
+    height + usize::from(extra)
 }
-fn demo_rows(l: Layout, d: &Demo) -> DemoRows {
-    let mut lines = vec![];
+fn demo_extent(l: Layout, d: &Demo, mut out: Option<&mut Vec<(usize, Line)>>) -> (usize, usize) {
+    let mut height = 0;
     for (source, line) in d
         .buffer
         .iter()
         .chain(std::iter::once(&d.prompt()))
         .enumerate()
     {
-        wrapped(source, line, l.cols as usize, &mut lines)
-    }
-    // A full prompt wraps its cursor to the next row, never into the gutter.
-    if lines.last().is_some_and(|(_, line)| {
-        line.0.iter().map(|(_, t)| width(t)).sum::<usize>() == l.cols as usize
-    }) {
-        lines.push((d.buffer.len(), Line(Vec::new())));
+        height += wrapped(
+            source,
+            line,
+            l.cols as usize,
+            out.as_deref_mut(),
+            source == d.buffer.len(),
+        );
     }
     let rows = l.rows as usize;
     // Keep the pixel artwork at a fixed size even with a small font.
@@ -1044,9 +1275,23 @@ fn demo_rows(l: Layout, d: &Demo) -> DemoRows {
     } else {
         0
     };
-    let start = (art_rows + lines.len())
-        .saturating_sub(rows)
-        .saturating_sub(d.offset);
+    (art_rows, (art_rows + height).saturating_sub(rows))
+}
+
+pub fn demo_scroll_limit(l: Layout, d: &Demo) -> usize {
+    let (_, limit) = demo_extent(l, d, None);
+    // Preserve the original wheel offset behavior on an unscrolled welcome screen.
+    if limit == 0 {
+        d.buffer.len() + 9
+    } else {
+        limit
+    }
+}
+
+fn demo_rows(l: Layout, d: &Demo) -> DemoRows {
+    let mut lines = vec![];
+    let (art_rows, limit) = demo_extent(l, d, Some(&mut lines));
+    let start = limit.saturating_sub(d.offset);
     DemoRows {
         lines,
         art_rows,
@@ -1073,7 +1318,7 @@ pub fn welcome(s: &mut Scene, l: Layout, d: &Demo) {
             true,
             true,
         );
-        s.mono(tx + 102., y + 24., "v0.1.21", DIM);
+        s.mono(tx + 102., y + 24., "v0.1.31", DIM);
         s.mono(tx, y + 63., "guest@tide", FG);
         s.ui(
             tx,
@@ -1143,6 +1388,9 @@ impl FormKind {
 
 #[derive(Default)]
 pub struct Detail<'a> {
+    pub share: ShareBadge,
+    pub share_form: ShareForm,
+    pub share_online: bool,
     pub forwards: Option<&'a ForwardList>,
     pub form: FormKind,
     pub auth: Auth,
@@ -1206,6 +1454,15 @@ pub fn overlay(s: &mut Scene, l: Layout, d: Dialog<'_>) {
             SERVER,
         ),
         Hosts => ("主机", 490., SERVER),
+        Share => (
+            "共享本机代理",
+            if d.detail.share == ShareBadge::Off {
+                432.
+            } else {
+                338.
+            },
+            LINK,
+        ),
         Forwards => (
             "端口转发",
             if d.detail.forwards.is_some() {
@@ -1222,6 +1479,7 @@ pub fn overlay(s: &mut Scene, l: Layout, d: Dialog<'_>) {
         Settings => ("设置", 474., GEAR),
         Preview => unreachable!("drawn by the native document viewer"),
         FilePath => ("打开远程路径", 202., file_panel::FOLDER),
+        Paste { .. } => ("确认粘贴", 224., COPY),
         Help => ("快捷键", 504., KEYS),
         Verify => ("核对服务器指纹", 286., SHIELD),
         Connecting => ("正在连接", 195., SERVER),
@@ -1302,7 +1560,15 @@ pub fn overlay(s: &mut Scene, l: Layout, d: Dialog<'_>) {
     s.hit(rect(x + width - 55., y + 17., 36., 36.), Action::Cancel);
     if !matches!(
         d.panel,
-        New | Help | Forwards | FilePath | Hosts | Quit | CloseWindow | ForgetPassword | Remove(_)
+        New | Help
+            | Forwards
+            | FilePath
+            | Hosts
+            | Quit
+            | CloseWindow
+            | ForgetPassword
+            | Remove(_)
+            | Share
     ) {
         s.text(
             rect(a, y + 66., 455., 21.),
@@ -1315,6 +1581,31 @@ pub fn overlay(s: &mut Scene, l: Layout, d: Dialog<'_>) {
     }
     match d.panel {
         Settings | Preview => unreachable!(),
+        Share => share_ui::draw(s, x, y, bottom, &d),
+        Paste { lines, trailing } => {
+            s.ui(
+                a,
+                y + 96.,
+                format!("共 {lines} 行。此终端可能把换行当作回车，立即执行命令。"),
+                14.,
+                FG,
+                false,
+            );
+            s.ui(
+                a,
+                y + 121.,
+                if trailing {
+                    "原文末尾有换行，最后一行也可能执行。修改后请重新粘贴。"
+                } else {
+                    "将发送最初粘贴的内容。如有修改，请取消后重新粘贴。"
+                },
+                13.,
+                if trailing { AMBER } else { QUIET },
+                false,
+            );
+            s.btn(x + 254., bottom, 83., "取消", Action::Cancel, false);
+            s.btn(x + 349., bottom, 133., "粘贴  ⌘↵", Action::Submit, true);
+        }
         Forwards => forward_view::draw(s, x, y, &d),
         FilePath => {
             s.add(rect(a, y + 68., 454., 36.), Shape::Field(6));
@@ -1711,7 +2002,7 @@ pub fn overlay(s: &mut Scene, l: Layout, d: Dialog<'_>) {
                 ("⌘ 点击", "预览图片或 PDF，其他路径打开 SFTP"),
                 ("⌘ B", "显示或收起侧边栏"),
                 ("⌘ C  /  ⌘ ⇧ C", "复制选区 / 复制当前屏幕"),
-                ("⌘ V", "粘贴文本或截图"),
+                ("⌘ V", "粘贴多行文本或截图"),
                 ("⌘ W", "关闭当前标签页"),
                 ("⌘ /", "快捷键"),
                 ("⌘ ,", "设置"),
@@ -1787,7 +2078,9 @@ mod tab_tests {
                 300.,
                 784.,
                 &Chrome {
+                    first_tab: None,
                     preview_phase: None,
+                    share: ShareBadge::Off,
                     forwards: 0,
                     tabs: &tabs,
                     active_tab,
@@ -1837,7 +2130,9 @@ mod tab_tests {
                         let s = frame(
                             l,
                             Chrome {
+                                first_tab: None,
                                 preview_phase: None,
+                                share: ShareBadge::Off,
                                 forwards: 0,
                                 tabs: &tabs[..count],
                                 active_tab: active.id,
@@ -1896,7 +2191,9 @@ mod tab_tests {
             300.,
             784.,
             &Chrome {
+                first_tab: None,
                 preview_phase: None,
+                share: ShareBadge::Off,
                 forwards: 0,
                 tabs: &tabs,
                 active_tab: 2,
@@ -1940,7 +2237,9 @@ mod tab_tests {
                 recent: &[],
                 remote: None,
                 notice: "",
+                first_tab: None,
                 preview_phase: None,
+                share: ShareBadge::Off,
                 forwards: 0,
             },
             true,
@@ -2001,7 +2300,9 @@ mod tab_tests {
                         recent: &[],
                         remote: None,
                         notice: "",
+                        first_tab: None,
                         preview_phase: Some(phase),
+                        share: ShareBadge::Off,
                         forwards: 0,
                     },
                     motion,
@@ -2041,6 +2342,82 @@ mod tab_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_proxy_action_has_its_own_row_and_dialog_at_all_window_sizes() {
+        let host = Profile::parse("example.invalid", "22", "guest", "").unwrap();
+        let recent = [Recent {
+            name: "示例".into(),
+            profile: host.clone(),
+        }];
+        let tabs = [TabInfo::new(1, "计算集群".into(), TabState::Live)];
+        for (w, h) in [(880., 580.), (1140., 710.), (3840., 2160.)] {
+            let layout = Layout::new(w, h, 1.);
+            for (remote, share) in [
+                (None, ShareBadge::Off),
+                (Some(&host), ShareBadge::Off),
+                (Some(&host), ShareBadge::On),
+                (Some(&host), ShareBadge::Recover),
+            ] {
+                let mut scene = frame(
+                    layout,
+                    Chrome {
+                        first_tab: None,
+                        preview_phase: None,
+                        share,
+                        forwards: 1,
+                        tabs: &tabs,
+                        active_tab: 1,
+                        recent: &recent,
+                        remote,
+                        notice: "",
+                    },
+                );
+                let area = |action| scene.hits.iter().find(|(_, a)| *a == action).unwrap().0;
+                let options = area(Action::ShareOptions);
+                let label = |text: &str| {
+                    scene.nodes.iter().any(
+                        |node| matches!(&node.shape, Shape::Label { value, .. } if value == text),
+                    )
+                };
+                assert!(label("共享本机代理"));
+                assert_eq!(label("选主机"), remote.is_none());
+                assert!(options.y >= area(Action::Forward(ForwardAction::Open)).y + options.h);
+                assert!(options.y + options.h <= area(Action::Recent(0)).y);
+                if remote.is_none() {
+                    assert!(!scene.hits.iter().any(|(_, a)| *a == Action::ToggleShare));
+                    continue;
+                }
+                let toggle = area(Action::ToggleShare);
+                assert!(options.x + options.w <= toggle.x && toggle.x + toggle.w <= layout.side);
+                overlay(
+                    &mut scene,
+                    layout,
+                    Dialog {
+                        panel: Panel::Share,
+                        detail: Detail {
+                            share,
+                            share_online: true,
+                            ..Default::default()
+                        },
+                        progress: 1.,
+                        address: &host.address(),
+                        message: "",
+                        algorithm: "",
+                        fingerprint: "",
+                    },
+                );
+                let mut hits = scene.hits.iter().filter(|(_, a)| *a == Action::ToggleShare);
+                let (button, _) = hits.next().unwrap();
+                assert!(
+                    hits.next().is_none()
+                        && button.x > layout.side
+                        && button.x + button.w < w
+                        && button.y + button.h < h
+                );
+            }
+        }
+    }
     #[test]
     fn workspace_surfaces_keep_their_gutters_and_grid_at_all_widths() {
         let l = Layout::new(1140., 710., 1.);
@@ -2103,7 +2480,9 @@ mod tests {
         let mut s = frame(
             l,
             Chrome {
+                first_tab: None,
                 preview_phase: None,
+                share: ShareBadge::Off,
                 forwards: 0,
                 tabs: &[],
                 active_tab: 0,
@@ -2150,6 +2529,42 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_fits_the_workspace_and_keeps_verification_errors_visible() {
+        let reason = format!(
+            "主机密钥已变化，已阻止连接。已保存 SHA256:{}，收到 SHA256:{}。请向管理员核实。",
+            "x".repeat(43),
+            "y".repeat(43)
+        );
+        for (w, h) in [(880., 580.), (1140., 710.), (3840., 2160.)] {
+            for open in [0., 1.] {
+                let l = Layout::new(w, h, open);
+                let area = l.content_bounds();
+                let mut s = Scene::default();
+                let address = format!("guest@{}.example:2222", "a".repeat(60));
+                reconnect(&mut s, l, &"开发".repeat(50), &address, &reason);
+                assert!(s.cursor.is_none());
+                assert_eq!(s.hits.len(), 2);
+                for (r, action) in &s.hits {
+                    assert!(matches!(
+                        action,
+                        Action::CloseDisconnected | Action::Reconnect
+                    ));
+                    assert!(area.contains(r.x, r.y) && area.contains(r.x + r.w, r.y + r.h));
+                }
+                let labels: String = s
+                    .nodes
+                    .iter()
+                    .filter_map(|n| match &n.shape {
+                        Shape::Label { value, .. } => Some(value.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(labels.contains(&reason) && labels.contains(".example:2222"));
+                assert!(labels.contains("关闭标签") && labels.contains("重新连接"));
+            }
+        }
+    }
+    #[test]
     fn long_identity_changes_are_not_elided() {
         let mut scene = Scene::default();
         let message = format!(
@@ -2185,6 +2600,11 @@ mod tests {
     #[test]
     fn button_bounds_fit() {
         for panel in [
+            Panel::Share,
+            Panel::Paste {
+                lines: 65536,
+                trailing: true,
+            },
             Panel::Hosts,
             Panel::Settings,
             Panel::Quit,

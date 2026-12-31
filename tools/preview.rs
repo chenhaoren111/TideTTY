@@ -68,7 +68,9 @@ fn scene_preview(
     let mut scene = frame(
         l,
         Chrome {
+            first_tab: None,
             preview_phase: Some(0.),
+                share: ShareBadge::Off,
             forwards: 0,
             tabs: &tabs,
             active_tab,
@@ -122,6 +124,9 @@ fn scene_preview(
 
 enum WorkspaceView {
     Terminal,
+    Disconnected,
+    Share,
+    ShareManual,
     Files,
     Forwards,
     Glow(f32),
@@ -163,8 +168,12 @@ fn example_forwards() -> ForwardList {
 
 fn workspace_preview(theme: settings::Theme, view: WorkspaceView) -> String {
     let show_files = matches!(view, WorkspaceView::Files);
+    let sharing = matches!(view, WorkspaceView::Share);
+    let manual = matches!(view, WorkspaceView::ShareManual);
+    let share = if sharing { ShareBadge::On } else { ShareBadge::Off };
+    let status = if sharing { "HTTP · 远端 127.0.0.1:41001 → Mac 127.0.0.1:7890" } else { "" };
     let forwards = match view {
-        WorkspaceView::Terminal => ForwardList::default(),
+        WorkspaceView::Terminal | WorkspaceView::Disconnected | WorkspaceView::Share | WorkspaceView::ShareManual => ForwardList::default(),
         _ => example_forwards(),
     };
     let phase = match view {
@@ -184,6 +193,10 @@ fn workspace_preview(theme: settings::Theme, view: WorkspaceView) -> String {
         TabInfo::new(3, "文件服务器".into(), TabState::Live),
     ];
     number_tabs(&mut tabs);
+    let offline = matches!(view, WorkspaceView::Disconnected);
+    if offline {
+        tabs[1].state = TabState::Disconnected;
+    }
     tabs[0].busy = matches!(view, WorkspaceView::Files | WorkspaceView::Glow(_));
     let recent = ["tide.example", "files.example", "gpu04.example"]
         .into_iter()
@@ -196,15 +209,21 @@ fn workspace_preview(theme: settings::Theme, view: WorkspaceView) -> String {
     let mut scene = frame(
         layout,
         Chrome {
+            first_tab: None,
             preview_phase:Some(phase),
+            share,
             forwards: forwards.count(),
             tabs: &tabs,
             active_tab: 2,
             recent: &recent,
-            remote: Some(&recent[0].profile),
-            notice: "",
+            remote: (!offline).then_some(&recent[0].profile),
+            notice: status,
         },
     );
+    if offline {
+        reconnect(&mut scene, layout, &recent[0].name, &recent[0].profile.address(), "连接已中断，请检查网络或服务器状态。");
+        return svg(scene);
+    }
     if matches!(view, WorkspaceView::Glow(_)) {
         // Use the actual workspace strip, excluding the title bar's left margin.
         scene.nodes.retain(|n| n.r.y < HEAD);
@@ -251,19 +270,22 @@ fn workspace_preview(theme: settings::Theme, view: WorkspaceView) -> String {
         terminal.key("enter", false);
     }
     welcome(&mut scene, layout, &terminal);
-    if matches!(view, WorkspaceView::Forwards) {
+    if sharing || manual || matches!(view, WorkspaceView::Forwards) {
         overlay(
             &mut scene,
             layout,
             Dialog {
-                panel: Panel::Forwards,
+                panel: if sharing || manual { Panel::Share } else { Panel::Forwards },
                 detail: Detail {
+                    share,
+                    share_online: true,
+                    share_form: ShareForm {manual, protocol: ProxyProtocol::Http},
                     forwards: Some(&forwards),
                     ..Default::default()
                 },
                 progress: 1.,
                 address: &recent[0].profile.address(),
-                message: "",
+                message: status,
                 algorithm: "",
                 fingerprint: "",
             },
@@ -299,10 +321,11 @@ fn svg_region(scene: Scene, x0: usize, width: usize, height: usize) -> String {
                 let scale=if view=="0 0 24 24"{w/24.}else{w/210.};
                 write!(out,r#"<path transform="scale({scale})" d="{path}" {paint}/>"#)
             }
-            Shape::Label{value,size,color,mono,bold,..}=>{
+            Shape::Label{value,size,color,mono,bold,centered,..}=>{
                 let font=if mono{"Menlo, PingFang SC, monospace"}else{"Helvetica Neue, PingFang SC, sans-serif"};
                 let weight=if bold{600}else{400};let base=h/2.+size*0.36;let value=escape(&value);
-                write!(out,r##"<text xml:space="preserve" y="{base}" font-size="{size}" font-family="{font}" font-weight="{weight}" fill="#{color:06x}">{value}</text>"##)
+                let align=if centered{format!(r#" x="{}" text-anchor="middle""#,w/2.)}else{String::new()};
+                write!(out,r##"<text xml:space="preserve"{align} y="{base}" font-size="{size}" font-family="{font}" font-weight="{weight}" fill="#{color:06x}">{value}</text>"##)
             }
             Shape::Field(i)=>{
                 let border=if i==0{"63d4c0"}else{"313949"};
@@ -324,6 +347,9 @@ fn main() -> std::io::Result<()> {
     let root = Path::new(&dir);
     std::fs::create_dir_all(root)?;
     for (file, view) in [
+        ("TideTTY-Reconnect.svg", WorkspaceView::Disconnected),
+        ("TideTTY-Proxy.svg", WorkspaceView::Share),
+        ("TideTTY-Proxy-Manual.svg", WorkspaceView::ShareManual),
         ("TideTTY-SFTP.svg", WorkspaceView::Files),
         ("TideTTY-Forwards.svg", WorkspaceView::Forwards),
     ] {

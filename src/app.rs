@@ -9,7 +9,7 @@ use crate::{
     protocol::{self, Auth, Event, Input, Profile, Recent, SavedHost, Trust},
     ssh,
     storage::Store,
-    terminal::Terminal,
+    terminal::{Screen, Terminal, WheelMode},
 };
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Entity, Focusable, FontWeight,
@@ -29,9 +29,15 @@ mod selection;
 use crate::files::{Browser, FileAction, Operation};
 #[path = "preferences.rs"]
 mod preferences;
+#[path = "proxy_share.rs"]
+mod proxy_share;
 use preferences::{Fonts, Preferences};
+#[path = "tab_drag.rs"]
+mod tab_drag;
 #[path = "tab_glow.rs"]
 mod tab_glow;
+#[path = "tab_menu.rs"]
+mod tab_menu;
 #[path = "title_bar.rs"]
 mod title_bar;
 #[path = "viewer.rs"]
@@ -42,12 +48,19 @@ use workspace::Command;
 pub use workspace::Workspace;
 
 struct Pipe {
+    input_line: proxy_share::InputLine,
     terminal: Terminal,
     tx: mpsc::Sender<Input>,
+    // Only this transport can consume the clipboard snapshot after confirmation.
+    pending_paste: Option<PendingPaste>,
     _reader: gpui::Task<()>,
     // Only the originating session may fulfill its outstanding Finder drop.
     finder_reply: Option<tokio::sync::oneshot::Sender<bool>>,
     generation: u64,
+}
+struct PendingPaste {
+    bytes: Zeroizing<Vec<u8>>,
+    alternate: bool,
 }
 #[derive(Clone, Copy)]
 enum AfterClose {
@@ -58,6 +71,7 @@ enum AfterClose {
 pub enum Start {
     Welcome,
     PickHost,
+    PickForwardHost,
     Manual,
     Recent(Recent),
     Saved(SavedHost),
@@ -67,12 +81,16 @@ pub struct Tide {
     id: u64,
     front: bool,
     header: Vec<TabInfo>,
+    tab_strip: tab_drag::Strip,
+    tab_menu: Option<tab_menu::Menu>,
+    tab_title: Option<String>,
     title_bar: std::rc::Rc<title_bar::TitleBar>,
     picking_host: bool,
     session_name: String,
     files: Browser,
     media: viewer::Media,
     forwards: ForwardList,
+    share: proxy_share::Sharing,
     forward_seq: u64,
     forward_after_login: bool,
     busy: bool,
@@ -108,12 +126,16 @@ pub struct Tide {
     demo: Demo,
     grid: (u16, u16),
     scroll_px: f32,
+    scroll_mode: WheelMode,
     selecting: Option<selection::CellHit>,
     path_link: selection::PathLink,
     demo_selection: DemoSelection,
     store: Option<std::rc::Rc<Store>>,
     recent: Vec<Recent>,
     selected: Option<Profile>,
+    // Keep only the endpoint, title and last failure between attempts. The
+    // transport, terminal and any unsubmitted input belong to the old pipe.
+    disconnected: Option<String>,
     algorithm: String,
     fingerprint: String,
     pipe: Option<Pipe>,
@@ -134,7 +156,11 @@ impl Tide {
             .detach();
         let ime = cx.new(Ime::new);
         cx.subscribe(&ime, |this, _, ev: &Commit, cx| {
-            if this.front && this.panel.is_none() {
+            if this.front
+                && this.panel.is_none()
+                && this.tab_menu.is_none()
+                && this.disconnected.is_none()
+            {
                 this.type_text(&ev.0, cx);
             }
         })
@@ -158,12 +184,16 @@ impl Tide {
             id,
             front: false,
             header: vec![],
+            tab_strip: Default::default(),
+            tab_menu: None,
+            tab_title: None,
             title_bar: Default::default(),
             picking_host: false,
             session_name: String::new(),
             files: Browser::default(),
             media: viewer::Media::default(),
             forwards: ForwardList::default(),
+            share: proxy_share::Sharing::default(),
             forward_seq: 0,
             forward_after_login: false,
             busy: false,
@@ -199,12 +229,14 @@ impl Tide {
             demo: Demo::new(),
             grid: (94, 24),
             scroll_px: 0.,
+            scroll_mode: WheelMode::History,
             selecting: None,
             path_link: selection::PathLink::default(),
             demo_selection: DemoSelection::default(),
             store,
             recent,
             selected: None,
+            disconnected: None,
             algorithm: String::new(),
             fingerprint: String::new(),
             pipe: None,
@@ -218,7 +250,10 @@ impl Tide {
         this
     }
     fn info(&self) -> TabInfo {
-        let (title, state) = if self.pipe.is_some() || self.panel == Some(Panel::Error) {
+        let (title, state) = if self.pipe.is_some()
+            || self.disconnected.is_some()
+            || self.panel == Some(Panel::Error)
+        {
             let state = if self.live {
                 TabState::Live
             } else if matches!(
@@ -228,6 +263,8 @@ impl Tide {
                 TabState::Waiting
             } else if self.pipe.is_some() {
                 TabState::Connecting
+            } else if self.disconnected.is_some() {
+                TabState::Disconnected
             } else {
                 TabState::Failed
             };
@@ -235,21 +272,25 @@ impl Tide {
                 if self.session_name.is_empty() {
                     self.selected
                         .as_ref()
-                        .map(|p| p.host.clone())
-                        .unwrap_or_else(|| "连接失败".into())
+                        .map_or("连接失败", |p| p.host.as_str())
                 } else {
-                    self.session_name.clone()
+                    self.session_name.as_str()
                 },
                 state,
             )
         } else if self.panel == Some(Panel::New) && !self.kind.save_only() {
-            ("新建连接".into(), TabState::Draft)
+            ("新建连接", TabState::Draft)
         } else if self.picking_host {
-            ("选择主机".into(), TabState::Draft)
+            ("选择主机", TabState::Draft)
         } else {
-            ("主页".into(), TabState::Demo)
+            ("主页", TabState::Demo)
         };
-        let mut info = TabInfo::new(self.id, title, state);
+        // The override is presentation-only. Host records and SSH still use session_name.
+        let mut info = TabInfo::new(
+            self.id,
+            self.tab_title.as_deref().unwrap_or(title).into(),
+            state,
+        );
         info.busy = self.live && self.busy;
         info
     }
@@ -265,7 +306,7 @@ impl Tide {
     }
     fn confirm_all(&mut self, panel: Panel, cx: &mut Context<Self>) {
         if !matches!(self.panel, Some(Panel::Quit | Panel::CloseWindow)) {
-            self.before_quit = self.panel;
+            self.before_quit = self.panel.filter(|p| !matches!(p, Panel::Paste { .. }));
             self.show(Some(panel), cx);
         }
     }
@@ -273,6 +314,9 @@ impl Tide {
         self.born.elapsed().as_secs_f64()
     }
     fn show(&mut self, p: Option<Panel>, cx: &mut Context<Self>) {
+        if let Some(pipe) = &mut self.pipe {
+            pipe.pending_paste = None;
+        }
         if self.media.viewing()
             && !matches!(p, Some(Panel::Preview | Panel::Quit | Panel::CloseWindow))
         {
@@ -282,6 +326,9 @@ impl Tide {
             self.media.close(cx);
         }
         self.title_bar.cancel();
+        self.tab_strip.cancel();
+        self.tab_menu = None;
+        self.scroll_px = 0.;
         self.selecting = None;
         self.path_link.reset();
         let t = self.now();
@@ -304,6 +351,9 @@ impl Tide {
         );
         self.ime.update(cx, |ime, cx| ime.clear(cx));
         self.fields[4].update(cx, |field, cx| field.set(String::new(), cx));
+        if p.is_none() {
+            self.schedule_proxy(cx);
+        }
         self.focus_pending = true;
         cx.notify()
     }
@@ -317,6 +367,12 @@ impl Tide {
             Start::PickHost => {
                 self.picking_host = true;
                 self.host_list("", cx);
+            }
+            Start::PickForwardHost => {
+                self.forward_after_login = true;
+                self.picking_host = true;
+                self.page = 0;
+                self.host_list("连接后将打开端口转发，规则需手动启动", cx);
             }
             Start::Manual => self.form(FormKind::Quick, String::new(), None, cx),
             Start::Recent(p) => self.direct(p.profile, p.name, cx),
@@ -342,7 +398,7 @@ impl Tide {
         }
     }
     fn launch(&mut self, start: Start, force: bool, cx: &mut Context<Self>) {
-        if !force && self.pipe.is_none() {
+        if !force && self.pipe.is_none() && self.disconnected.is_none() {
             self.begin(start, cx);
             return;
         }
@@ -540,6 +596,11 @@ impl Tide {
             self.fail("无法读取已保存的指纹，已阻止连接。".into(), cx);
             return;
         };
+        if self.disconnected.is_none() {
+            self.share.fresh_login();
+        } else if self.selected.as_ref() != Some(&p) {
+            self.share = Default::default();
+        }
         let name = name.trim();
         self.session_name =
             if !name.is_empty() && name != p.address() && !name.chars().any(char::is_control) {
@@ -614,14 +675,17 @@ impl Tide {
         let mut terminal = Terminal::new(self.grid.0, self.grid.1);
         terminal.set_theme(self.prefs.settings.theme);
         self.pipe = Some(Pipe {
+            input_line: Default::default(),
             terminal,
             tx,
+            pending_paste: None,
             _reader: reader,
             finder_reply: None,
             generation,
         });
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
+        self.share.detach();
         self.clear_selection();
         self.files.cancel();
         self.media.clear(cx);
@@ -640,9 +704,46 @@ impl Tide {
         self.fields[4].update(cx, |f, cx| f.set(String::new(), cx));
     }
     fn fail(&mut self, msg: String, cx: &mut Context<Self>) {
+        let retry = self.live || self.disconnected.is_some();
         self.stop(cx);
-        self.message = msg;
-        self.show(Some(Panel::Error), cx)
+        if !retry || self.selected.is_none() {
+            self.message = msg;
+            self.show(Some(Panel::Error), cx);
+            return;
+        }
+        self.notice.clear();
+        self.disconnected = Some(msg);
+        // Keep independent dialogs open. Do not restore a stale transport
+        // prompt when a window-wide confirmation is cancelled.
+        let panel = match self.panel {
+            Some(Panel::Quit | Panel::CloseWindow) => {
+                self.before_quit = None;
+                self.panel
+            }
+            Some(
+                Panel::Hosts
+                | Panel::Help
+                | Panel::Settings
+                | Panel::Remove(_)
+                | Panel::ForgetPassword,
+            ) => self.panel,
+            Some(Panel::New) if self.kind.save_only() => self.panel,
+            _ => None,
+        };
+        self.show(panel, cx);
+        self.fading = None;
+    }
+    fn reconnect(&mut self, cx: &mut Context<Self>) {
+        if self.front
+            && self.panel.is_none()
+            && self.pipe.is_none()
+            && self.disconnected.is_some()
+            && let Some(profile) = self.selected.clone()
+        {
+            // Never re-read editable form fields or replay a one-time password.
+            // direct() validates the profile and reads the current host pin.
+            self.direct(profile, self.session_name.clone(), cx);
+        }
     }
     fn send(&mut self, input: Input, cx: &mut Context<Self>) -> bool {
         let unsent = match &self.pipe {
@@ -667,6 +768,8 @@ impl Tide {
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
+        let mut terminal_changed = false;
+        let mut proxy_bound = false;
         let start = Instant::now();
         let mut received = 0;
         for _ in 0..32 {
@@ -678,8 +781,21 @@ impl Tide {
             };
             changed = true;
             match event {
-                Event::Files(result) => self.file_event(result, cx),
+                Event::Files(result) => {
+                    let pasting = self.files.pasting;
+                    self.file_event(result, cx);
+                    // Completing an image paste can scroll the terminal and
+                    // changes whether the shell is safe to update.
+                    terminal_changed |= pasting != self.files.pasting;
+                }
                 Event::Forwarded(attempt) => self.forward_started(attempt),
+                Event::ProxyForwarded(id, port) => {
+                    self.proxy_bound(id, port, cx);
+                    proxy_bound = true;
+                }
+                Event::ForwardStopped(id, error) if self.share.owns(id) => {
+                    self.proxy_stopped(error, cx)
+                }
                 Event::ForwardStopped(attempt, error) => self.forward_stopped(attempt, error),
                 Event::Status(s) => self.message = s,
                 Event::HostKey {
@@ -708,7 +824,10 @@ impl Tide {
                     )
                 }
                 Event::Connected => {
+                    terminal_changed = true;
                     self.live = true;
+                    self.disconnected = None;
+                    self.resume_proxy(cx);
                     if self.files.open {
                         self.file_request(Operation::List(".".into()));
                     }
@@ -729,8 +848,16 @@ impl Tide {
                 }
                 Event::Data(bytes) => {
                     received += bytes.len();
+                    let Some(bytes) = self.proxy_output(bytes, cx) else {
+                        continue;
+                    };
+                    terminal_changed = true;
                     let Some(pipe) = &mut self.pipe else { return };
-                    for reply in pipe.terminal.feed(&bytes) {
+                    let was_alternate = pipe.terminal.alternate();
+                    let replies = pipe.terminal.feed(&bytes);
+                    pipe.input_line
+                        .output(&bytes, was_alternate && !pipe.terminal.alternate());
+                    for reply in replies {
                         if !self.send(Input::Data(reply), cx) {
                             return;
                         }
@@ -745,32 +872,44 @@ impl Tide {
         if let Some(pipe) = &mut self.pipe {
             let (flushed, replies) = pipe.terminal.flush_expired();
             changed |= flushed;
+            terminal_changed |= flushed;
             for reply in replies {
                 if !self.send(Input::Data(reply), cx) {
                     return;
                 }
             }
         }
-        if changed && self.live {
-            self.collect_inline(cx);
+        // File progress and notices still repaint, but must not restart the
+        // prompt settling timer or trigger another scan of unchanged output.
+        if self.live && (terminal_changed || proxy_bound) {
+            self.schedule_proxy(cx);
         }
-        if changed
-            && self.live
-            && let Some(pipe) = &self.pipe
-        {
+        if terminal_changed && self.live {
+            self.refresh_terminal_state(cx);
+        }
+        if changed && self.front {
+            cx.notify();
+        }
+    }
+    fn refresh_terminal_state(&mut self, cx: &mut Context<Self>) {
+        self.collect_inline(cx);
+        if let Some(pipe) = &self.pipe {
             let busy = pipe.terminal.codex_busy();
             if busy != self.busy {
                 self.busy = busy;
                 cx.emit(Command::Changed);
             }
         }
-        if changed && self.front {
+        if self.front {
             self.path_link.invalidate();
-            cx.notify()
         }
     }
     fn submit(&mut self, cx: &mut Context<Self>) {
         match self.panel {
+            Some(Panel::Share) if self.share.badge() == ShareBadge::Off => {
+                self.save_share(self.live, cx)
+            }
+            Some(Panel::Paste { .. }) => self.confirm_paste(cx),
             Some(Panel::Forwards) if self.live => {
                 self.forward_action(ForwardAction::Save(false), cx)
             }
@@ -796,6 +935,28 @@ impl Tide {
     }
     fn act(&mut self, a: Act, w: &mut Window, cx: &mut Context<Self>) {
         match a {
+            Act::ShareOptions if self.panel.is_none() => self.share_options(cx),
+            Act::ShareHosts if self.panel.is_none() && self.pipe.is_none() => {
+                self.page = 0;
+                self.host_list(
+                    "连接主机后，点击侧栏「共享本机代理」右侧的开关即可开启。",
+                    cx,
+                );
+            }
+            Act::ManualShare(manual) if self.panel == Some(Panel::Share) => {
+                self.set_share_mode(manual)
+            }
+            Act::ShareProtocol(protocol)
+                if self.panel == Some(Panel::Share) && self.share.form.manual =>
+            {
+                self.share.form.protocol = protocol;
+                self.share.form_error = "";
+            }
+            Act::SaveShare => self.save_share(false, cx),
+            Act::EditShare => self.edit_share(cx),
+            Act::ToggleShare if matches!(self.panel, None | Some(Panel::Share)) => {
+                self.toggle_share(cx)
+            }
             Act::Files(action) => self.file_action(action, w, cx),
             Act::Forward(action) => self.forward_action(action, cx),
             Act::Focus => w.focus(&self.ime.focus_handle(cx), cx),
@@ -824,6 +985,12 @@ impl Tide {
             Act::NewTab => cx.emit(Command::Open(Start::PickHost)),
             Act::SelectTab(id) => cx.emit(Command::Select(id)),
             Act::CloseTab(id) => cx.emit(Command::Close(id)),
+            Act::Reconnect => self.reconnect(cx),
+            Act::CloseDisconnected
+                if self.disconnected.is_some() && self.pipe.is_none() && self.panel.is_none() =>
+            {
+                cx.emit(Command::Close(self.id))
+            }
             Act::Remember if self.auth == Auth::Password => self.remember = !self.remember,
             Act::ForgetPassword if self.auth == Auth::Password => self.ask_forget(cx),
             Act::ConfirmForget if self.panel == Some(Panel::ForgetPassword) => {
@@ -902,6 +1069,7 @@ impl Tide {
                 AfterClose::Tab => cx.emit(Command::Remove),
                 AfterClose::Demo => {
                     self.stop(cx);
+                    self.share = Default::default();
                     self.show(None, cx)
                 }
             },
@@ -917,20 +1085,8 @@ impl Tide {
             }
             Act::Help => self.show(Some(Panel::Help), cx),
             Act::Copy => {
-                let content = if let Some(pipe) = self.pipe.as_ref().filter(|_| self.live) {
-                    pipe.terminal
-                        .screen()
-                        .lines
-                        .into_iter()
-                        .map(|row| {
-                            let mut line = String::new();
-                            for run in row {
-                                line.push_str(&run.text)
-                            }
-                            line.trim_end().to_string()
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                let mut content = if let Some(pipe) = self.pipe.as_ref().filter(|_| self.live) {
+                    pipe.terminal.visible_text()
                 } else {
                     self.demo
                         .buffer
@@ -940,7 +1096,8 @@ impl Tide {
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
-                cx.write_to_clipboard(ClipboardItem::new_string(content.trim_end().to_owned()));
+                content.truncate(content.trim_end().len());
+                cx.write_to_clipboard(ClipboardItem::new_string(content));
                 self.notice = "已复制终端文本".into()
             }
             Act::Cancel => match self.panel {
@@ -1032,7 +1189,7 @@ impl Tide {
         self.notice.clear();
         if let Some(pipe) = self.pipe.as_mut().filter(|_| self.live) {
             pipe.terminal.bottom();
-            self.send(Input::Data(s.as_bytes().to_vec()), cx);
+            self.user_data(s.as_bytes().to_vec(), cx);
         } else {
             self.demo.write(s)
         }
@@ -1054,38 +1211,74 @@ impl Tide {
             cx.notify();
             return;
         }
-        let Some(mut text) = item.text() else {
+        let Some(text) = item.text().filter(|s| !s.is_empty()) else {
             return;
         };
-        if text.contains(['\n', '\r']) {
-            self.notice = "已拦截多行粘贴，请逐行确认".into()
-        } else {
-            match protocol::paste_bytes(
-                &text,
-                self.pipe
-                    .as_ref()
-                    .is_some_and(|p| p.terminal.bracketed_paste()),
-            ) {
+        let text = Zeroizing::new(text);
+        if !self.live {
+            match protocol::normalized_paste(&text).and_then(|s| self.demo.paste(&s)) {
+                Ok(()) => {
+                    self.clear_selection();
+                    self.notice.clear();
+                }
                 Err(msg) => self.notice = msg.into(),
-                Ok(bytes) if self.live => {
-                    self.notice.clear();
-                    self.clear_selection();
+            }
+        } else if let Some(pipe) = &self.pipe {
+            let bracketed = pipe.terminal.bracketed_paste();
+            let alternate = pipe.terminal.alternate();
+            match protocol::paste_bytes(&text, bracketed) {
+                Err(msg) => self.notice = msg.into(),
+                Ok(bytes) if !bracketed && bytes.contains(&b'\r') => {
+                    // A plain PTY can treat each CR as Enter. Never send a
+                    // prefix while waiting, or re-read a changed clipboard.
+                    let trailing = bytes.ends_with(b"\r");
+                    let lines =
+                        bytes.iter().filter(|&&b| b == b'\r').count() + usize::from(!trailing);
+                    self.show(Some(Panel::Paste { lines, trailing }), cx);
                     if let Some(pipe) = &mut self.pipe {
-                        pipe.terminal.bottom();
+                        pipe.pending_paste = Some(PendingPaste {
+                            bytes: Zeroizing::new(bytes),
+                            alternate,
+                        });
                     }
-                    self.send(Input::Data(bytes), cx);
                 }
-                Ok(_) => {
-                    self.notice.clear();
-                    self.clear_selection();
-                    self.demo.write(&text);
-                }
+                Ok(bytes) => self.send_paste(bytes, cx),
             }
         }
-        text.zeroize();
         cx.notify()
     }
+
+    fn confirm_paste(&mut self, cx: &mut Context<Self>) {
+        let pending = self.pipe.as_mut().and_then(|pipe| {
+            pipe.pending_paste.take().filter(|p| {
+                self.front
+                    && self.live
+                    && !pipe.terminal.bracketed_paste()
+                    && pipe.terminal.alternate() == p.alternate
+            })
+        });
+        self.show(None, cx);
+        if let Some(mut pending) = pending {
+            self.send_paste(std::mem::take(&mut *pending.bytes), cx);
+        } else {
+            self.notice = "终端状态已变化，请重新粘贴".into();
+        }
+    }
+
+    fn send_paste(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.notice.clear();
+        self.clear_selection();
+        if let Some(pipe) = &mut self.pipe {
+            pipe.terminal.bottom();
+        }
+        // A single queue entry keeps embedded newlines and subsequent keys ordered.
+        self.user_data(bytes, cx);
+    }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.tab_menu.is_some() {
+            self.tab_menu_key(e, w, cx);
+            return;
+        }
         let k = e.keystroke.key.as_str();
         let m = &e.keystroke.modifiers;
         if self.ime.read(cx).composing()
@@ -1177,7 +1370,20 @@ impl Tide {
                 "enter" | "return" if panel == Panel::Settings && self.font_menu => {
                     self.act(Act::FontMenu, w, cx)
                 }
+                "enter" | "return" if matches!(panel, Panel::Paste { .. }) && !m.platform => {}
                 "enter" | "return" => self.submit(cx),
+                "tab"
+                    if panel == Panel::Share
+                        && self.share.badge() == ShareBadge::Off
+                        && self.share.form.manual =>
+                {
+                    let next = if self.fields[10].focus_handle(cx).is_focused(w) {
+                        11
+                    } else {
+                        10
+                    };
+                    w.focus(&self.fields[next].focus_handle(cx), cx);
+                }
                 "tab" if panel == Panel::Forwards && self.live => {
                     let order = if self.forwards.proxy() {
                         &[7usize][..]
@@ -1207,6 +1413,10 @@ impl Tide {
                 "right" if panel == Panel::Hosts => self.act(Act::Page(self.page + 1), w, cx),
                 _ => return,
             }
+        } else if self.disconnected.is_some() && !m.platform {
+            if matches!(k, "enter" | "return") && !e.is_held && !m.shift && !m.control && !m.alt {
+                self.reconnect(cx);
+            }
         } else if self.files.pasting && !m.platform && matches!(k, "enter" | "return" | "escape") {
             if k == "escape" {
                 self.files.cancel();
@@ -1217,6 +1427,7 @@ impl Tide {
             cx.notify();
         } else if m.platform {
             match (k, m.shift) {
+                ("o" | "f" | "c" | "v", _) if self.disconnected.is_some() => {}
                 ("o", false) => self.open_preview_path(cx),
                 ("n", _) => self.act(Act::New, w, cx),
                 ("k", _) => self.act(Act::Hosts, w, cx),
@@ -1231,15 +1442,18 @@ impl Tide {
             }
         } else if let Some(bytes) = protocol::special_key(
             k,
-            m.control,
-            m.alt,
+            protocol::KeyModifiers {
+                shift: m.shift,
+                alt: m.alt,
+                ctrl: m.control,
+            },
             self.pipe.as_ref().is_some_and(|p| p.terminal.app_cursor()),
         ) {
             self.clear_selection();
             self.notice.clear();
             if let Some(pipe) = self.pipe.as_mut().filter(|_| self.live) {
                 pipe.terminal.bottom();
-                self.send(Input::Data(bytes), cx);
+                self.user_data(bytes, cx);
             } else {
                 self.demo.key(k, m.control)
             }
@@ -1261,58 +1475,92 @@ impl Tide {
         .with_files(self.live && self.files.open)
     }
     fn scroll(&mut self, e: &ScrollEvent, w: &mut Window, cx: &mut Context<Self>) {
-        if self.panel.is_some()
-            || !self
-                .layout(w, self.now())
-                .terminal_bounds()
-                .contains(e.position.x.into(), e.position.y.into())
+        if !self.accepts_pointer(cx) {
+            return;
+        }
+        let l = self.layout(w, self.now());
+        if !l
+            .terminal_bounds()
+            .contains(e.position.x.into(), e.position.y.into())
         {
             return;
         }
-        let lh = line_height(self.prefs.settings.size);
-        self.scroll_px += f32::from(e.delta.pixel_delta(px(lh)).y);
-        let count = (self.scroll_px / lh) as i32;
+        let local_only = e.modifiers.shift || self.selecting.is_some();
+        let mode = self
+            .pipe
+            .as_ref()
+            .filter(|_| self.live)
+            .map_or(WheelMode::History, |p| p.terminal.wheel_mode(local_only));
+        let delta = f32::from(e.delta.pixel_delta(px(l.lh)).y);
+        if mode != self.scroll_mode
+            || e.touch_phase == gpui::TouchPhase::Started
+            || delta * self.scroll_px < 0.
+        {
+            self.scroll_mode = mode;
+            self.scroll_px = 0.;
+        }
+        if e.touch_phase == gpui::TouchPhase::Cancelled || mode == WheelMode::Ignore {
+            self.scroll_px = 0.;
+            return;
+        }
+        self.scroll_px += delta;
+        let count = (self.scroll_px / l.lh) as i32;
         if count == 0 {
             return;
         }
-        self.scroll_px -= count as f32 * lh;
+        self.scroll_px %= l.lh;
         if let Some(pipe) = self.pipe.as_mut().filter(|_| self.live) {
-            if !pipe.terminal.alternate() {
-                pipe.terminal.scroll(count);
-                self.path_link.invalidate();
-                if let Some(hit) = self.selecting {
-                    pipe.terminal.extend_selection(hit.col, hit.row, hit.right);
+            if mode != WheelMode::History {
+                // Coalesce a fling into one packet and leave space for typing,
+                // resize and disconnect. Congestion may drop wheel input only.
+                let hit = selection::CellHit::at(l, e.position);
+                if pipe.tx.capacity() > (pipe.tx.max_capacity() / 8).max(1)
+                    && let Some(bytes) = mode.encode(
+                        count,
+                        hit.col,
+                        hit.row,
+                        e.modifiers.alt,
+                        e.modifiers.control,
+                    )
+                {
+                    let _ = pipe.tx.try_send(Input::Data(bytes));
                 }
+                // The remote program decides whether a redraw is needed.
+                return;
+            }
+            pipe.terminal.scroll(count);
+            self.path_link.invalidate();
+            if let Some(hit) = self.selecting {
+                pipe.terminal.extend_selection(hit.col, hit.row, hit.right);
             }
         } else {
             self.clear_selection();
-            self.demo.offset = (self.demo.offset as i32 + count)
-                .clamp(0, self.demo.buffer.len() as i32 + 9) as usize
+            self.demo.offset = (self.demo.offset as i32)
+                .saturating_add(count)
+                .clamp(0, design::demo_scroll_limit(l, &self.demo) as i32)
+                as usize
         }
         cx.notify()
     }
-    fn content(&self, s: &mut Scene, l: Layout) {
+    fn content(&self, s: &mut Scene, l: Layout) -> Option<Screen> {
+        if let Some(reason) = &self.disconnected {
+            if self.pipe.is_none()
+                && let Some(profile) = &self.selected
+            {
+                let title = if self.session_name.is_empty() {
+                    &profile.host
+                } else {
+                    &self.session_name
+                };
+                design::reconnect(s, l, title, &profile.address(), reason);
+            }
+            return None;
+        }
         let Some(pipe) = self.pipe.as_ref().filter(|_| self.live) else {
             design::welcome_selected(s, l, &self.demo, &self.demo_selection);
-            return;
+            return None;
         };
         let screen = pipe.terminal.screen();
-        let bg = color(l.settings.theme, BASE);
-        for (row, runs) in screen.lines.into_iter().enumerate() {
-            let y = l.oy + row as f32 * l.lh;
-            for run in runs {
-                let r = rect(
-                    l.ox + run.col as f32 * l.cw,
-                    y,
-                    run.cells as f32 * l.cw,
-                    l.lh,
-                );
-                if run.bg != bg {
-                    s.raw_block(r, 0., run.bg)
-                }
-                s.terminal_text(r, run.text, f32::from(l.settings.size), run.fg, run.bold)
-            }
-        }
         self.path_link.paint(s, l);
         if let Some((col, row)) = screen.cursor {
             let r = rect(
@@ -1324,6 +1572,81 @@ impl Tide {
             s.block(rect(r.x, r.y, 2., r.h), 0., MINT);
             s.cursor = Some(r)
         }
+        Some(screen)
+    }
+
+    // The terminal already has a fixed cell layout. Paint it in one clipped
+    // layer instead of building a separate flex element for each glyph.
+    // Cursor, path hover, IME and inline previews still sit above this layer.
+    fn terminal_layer(&self, screen: Screen, l: Layout) -> impl IntoElement + use<> {
+        let font = self.prefs.font.clone();
+        let font_size = px(f32::from(l.settings.size));
+        let base = color(l.settings.theme, BASE);
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, w, cx| {
+                let height = w.pixel_snap(px(l.lh));
+                // Wide and combining glyphs are positioned individually. Reuse
+                // their shaped lines only within this paint (one font and size).
+                // Keep long ASCII runs and large clusters out of the cache.
+                let mut glyphs = std::collections::HashMap::<_, Box<gpui::ShapedLine>>::new();
+                for (row, runs) in screen.lines.into_iter().enumerate() {
+                    let y = bounds.top() + w.pixel_snap(px(row as f32 * l.lh));
+                    if y >= bounds.bottom() {
+                        break;
+                    }
+                    for run in runs {
+                        let x = bounds.left() + w.pixel_snap(px(run.col as f32 * l.cw));
+                        if x >= bounds.right() {
+                            break;
+                        }
+                        let origin = point(x, y);
+                        if run.bg != base {
+                            let right = bounds.left()
+                                + w.pixel_snap(px((run.col + run.cells) as f32 * l.cw));
+                            w.paint_quad(gpui::fill(
+                                Bounds::from_corners(origin, point(right, y + height)),
+                                rgb(run.bg),
+                            ));
+                        }
+                        if run.text.bytes().all(|b| b == b' ') {
+                            continue;
+                        }
+                        let key = (run.text.len() != run.cells && run.text.len() <= 23)
+                            .then(|| (run.text.clone(), run.fg, run.bold));
+                        if let Some(line) = key.as_ref().and_then(|k| glyphs.get(k)) {
+                            let _ = line.paint(origin, height, gpui::TextAlign::Left, None, w, cx);
+                            continue;
+                        }
+                        let mut face = font.clone();
+                        face.weight = if run.bold {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        };
+                        let style = gpui::TextRun {
+                            len: run.text.len(),
+                            font: face,
+                            color: rgb(run.fg).into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let line = w
+                            .text_system()
+                            .shape_line(run.text, font_size, &[style], None);
+                        let _ = line.paint(origin, height, gpui::TextAlign::Left, None, w, cx);
+                        if glyphs.len() < 64
+                            && let Some(key) = key
+                        {
+                            glyphs.insert(key, Box::new(line));
+                        }
+                    }
+                }
+            },
+        )
+        .absolute()
+        .size_full()
     }
     fn element(&self, node: Node) -> AnyElement {
         let Node { r, shape, opacity } = node;
@@ -1355,7 +1678,9 @@ impl Tide {
                 mono,
                 bold,
                 terminal,
+                centered,
             } => el
+                .when(centered, |el| el.text_center())
                 .when(terminal, |el| el.font(self.prefs.font.clone()))
                 .when(!terminal, |el| {
                     el.font_family(if mono { "Menlo" } else { ".SystemUIFont" })
@@ -1407,7 +1732,7 @@ impl Render for Tide {
             let title = self
                 .selected
                 .as_ref()
-                .filter(|_| self.pipe.is_some())
+                .filter(|_| self.pipe.is_some() || self.disconnected.is_some())
                 .map(|p| format!("{} — TideTTY", p.address()));
             w.set_window_title(title.as_deref().unwrap_or("TideTTY"));
             self.title_dirty = false;
@@ -1439,10 +1764,16 @@ impl Render for Tide {
         if self.focus_pending {
             let target = match self.panel {
                 Some(Panel::FilePath) => self.fields[6].focus_handle(cx),
+                Some(Panel::Share)
+                    if self.share.badge() == ShareBadge::Off && self.share.form.manual =>
+                {
+                    self.fields[10].focus_handle(cx)
+                }
                 Some(Panel::Forwards) if self.live => self.fields[self.next_focus].focus_handle(cx),
                 Some(Panel::New) => self.fields[self.next_focus].focus_handle(cx),
                 Some(Panel::Password | Panel::Passphrase) => self.fields[4].focus_handle(cx),
                 Some(_) => self.root.clone(),
+                None if self.disconnected.is_some() => self.root.clone(),
                 None => ime_handle.clone(),
             };
             w.focus(&target, cx);
@@ -1451,22 +1782,30 @@ impl Render for Tide {
         let mut scene = design::frame(
             l,
             Chrome {
+                first_tab: self.tab_strip.first,
                 preview_phase: None,
+                share: self.share.badge(),
                 forwards: self.forwards.count(),
                 tabs: &self.header,
                 active_tab: self.id,
                 recent: &self.recent,
                 remote: self.selected.as_ref().filter(|_| self.live),
-                notice: &self.notice,
+                notice: if self.notice.is_empty() {
+                    self.share.notice()
+                } else {
+                    &self.notice
+                },
             },
         );
         if self.live && self.files.open {
             design::file_panel(&mut scene, l, &self.files);
         }
         let frame_len = scene.nodes.len();
-        if self.panel != Some(Panel::Preview) {
-            self.content(&mut scene, l);
-        }
+        let screen = if self.panel == Some(Panel::Preview) {
+            None
+        } else {
+            self.content(&mut scene, l)
+        };
         let content_len = scene.nodes.len() - frame_len;
         if modal == Some(Panel::Preview) {
             scene.hits.retain(|(_, action)| {
@@ -1485,6 +1824,9 @@ impl Render for Tide {
                 l,
                 Dialog {
                     detail: Detail {
+                        share: self.share.badge(),
+                        share_form: self.share.form,
+                        share_online: self.live,
                         forwards: self.live.then_some(&self.forwards),
                         form: self.kind,
                         auth: self.auth,
@@ -1512,7 +1854,13 @@ impl Render for Tide {
                         .as_ref()
                         .map(Profile::address)
                         .unwrap_or_default(),
-                    message: &self.message,
+                    message: if panel == Panel::Share && !self.share.form_error.is_empty() {
+                        self.share.form_error
+                    } else if panel == Panel::Share {
+                        self.share.notice()
+                    } else {
+                        &self.message
+                    },
                     algorithm: &self.algorithm,
                     fingerprint: &self.fingerprint,
                 },
@@ -1529,15 +1877,25 @@ impl Render for Tide {
             .glows
             .retain(|g| self.front && scene.hits.iter().any(|(_, a)| *a == Act::CloseTab(g.id)));
         self.glow.sync(&scene.glows, w);
+        self.tab_strip.prepare(&mut scene, self.header.len());
         let mut root = div()
             .relative()
             .size_full()
             .overflow_hidden()
-            .track_focus(if self.panel.is_none() {
-                &ime_handle
-            } else {
-                &self.root
-            })
+            .track_focus(
+                if self.panel.is_none() && self.tab_menu.is_none() && self.disconnected.is_none() {
+                    &ime_handle
+                } else {
+                    &self.root
+                },
+            )
+            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
+                if e.keystroke.key == "escape" && this.tab_strip.cancel() {
+                    cx.notify();
+                    cx.stop_propagation();
+                    w.prevent_default();
+                }
+            }))
             .on_key_down(cx.listener(Self::key));
         let mut nodes = scene.nodes.into_iter();
         for node in nodes.by_ref().take(frame_len) {
@@ -1553,12 +1911,15 @@ impl Render for Tide {
             .w(px(bounds.w))
             .h(px(bounds.h))
             .overflow_hidden();
+        if let Some(screen) = screen {
+            viewport = viewport.child(self.terminal_layer(screen, l));
+        }
         for mut node in nodes.by_ref().take(content_len) {
             node.r.x -= bounds.x;
             node.r.y -= bounds.y;
             viewport = viewport.child(self.element(node));
         }
-        if self.panel.is_none() {
+        if self.panel.is_none() && self.disconnected.is_none() {
             let ime = self.ime.clone();
             let r = scene.cursor.unwrap_or(rect(l.ox, l.oy, l.cw, l.lh));
             viewport = viewport.child(
@@ -1605,6 +1966,30 @@ impl Render for Tide {
                     _ => ("hit", i),
                 };
                 let mut button = hit.id(id).occlude();
+                if matches!(action, Act::SelectTab(_) | Act::CloseTab(_)) {
+                    button =
+                        button.on_mouse_down(MouseButton::Right, cx.listener(Self::open_tab_menu));
+                }
+                if let Act::SelectTab(tab_id) = action
+                    && self.header.len() > 1
+                    && self.tab_strip.is_title(tab_id)
+                {
+                    root = root.child(
+                        button
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgba(hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                                    this.title_bar.cancel();
+                                    this.tab_strip.press(tab_id, e.position);
+                                    cx.notify();
+                                }),
+                            ),
+                    );
+                    continue;
+                }
                 if let Act::Files(FileAction::Enter(index) | FileAction::SaveAs(index)) = action {
                     button = button.on_scroll(cx.listener(Self::file_scroll));
                     button = self.download_row(button, index, l.files_bounds(), cx);
@@ -1640,6 +2025,21 @@ impl Render for Tide {
                 );
             }
         }
+        if self.header.len() > 1 {
+            root = root.child(self.tab_events(cx));
+            if self.tab_strip.dragging() {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(HEAD))
+                        .occlude()
+                        .cursor(CursorStyle::ClosedHand),
+                );
+            }
+        }
         if modal == Some(Panel::Preview) {
             root = root.child(self.viewer_element(l, cx));
         } else if modal.is_none() {
@@ -1647,7 +2047,9 @@ impl Render for Tide {
         }
         // This non-occluding hitbox gets first refusal on a Finder drop,
         // while normal clicks, scrolling and outbound drags reach the rows.
-        if self.file_drag_ready() {
+        if self.tab_menu.is_some() {
+            root = self.paint_tab_menu(root, l, cx);
+        } else if self.file_drag_ready() {
             root = root
                 .child(self.upload_target(l, cx))
                 .child(self.download_target(l, cx));

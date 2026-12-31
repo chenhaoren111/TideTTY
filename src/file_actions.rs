@@ -134,7 +134,7 @@ impl Tide {
                 if let Some(p) = &mut self.pipe {
                     p.terminal.bottom();
                 }
-                if !self.send(Input::Data(bytes), cx) {
+                if !self.user_data(bytes, cx) {
                     return;
                 }
             } else {

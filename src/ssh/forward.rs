@@ -58,6 +58,9 @@ struct Context {
     session: Arc<Session>,
     events: Output,
     routes: Routes,
+    // A server-assigned port is unknown until the bind acknowledgement.
+    // Serialize remote rule changes only, never the PTY or relayed streams.
+    remote_change: Arc<tokio::sync::Mutex<()>>,
     slots: Arc<Semaphore>,
 }
 
@@ -65,6 +68,7 @@ struct Rule {
     id: u64,
     remote: bool,
     port: u16,
+    share_proxy: bool,
     stop: Option<oneshot::Sender<()>>,
 }
 
@@ -81,6 +85,7 @@ impl Forwards {
                 session,
                 events,
                 routes,
+                remote_change: Default::default(),
                 slots: Arc::new(Semaphore::new(STREAM_LIMIT)),
             },
             rules: HashMap::new(),
@@ -88,7 +93,7 @@ impl Forwards {
         }
     }
 
-    fn start(&mut self, id: u64, spec: ForwardSpec) -> Option<Event> {
+    fn start(&mut self, id: u64, spec: ForwardSpec, share_proxy: bool) -> Option<Event> {
         let remote = spec.kind == ForwardKind::Remote;
         let port = spec.port;
         if self.rules.values().any(|r| r.id == id) {
@@ -96,13 +101,15 @@ impl Forwards {
         }
         let failure = if self.rules.len() >= RULE_LIMIT {
             Some("每个连接最多可启用 16 条转发")
+        } else if share_proxy && self.rules.values().any(|r| r.share_proxy) {
+            Some("当前会话已在共享本机代理")
         } else if self
             .rules
             .values()
             .any(|r| r.remote == remote && r.port == port)
         {
             Some("该监听端口已被当前会话占用")
-        } else if port == 0
+        } else if (port == 0 && !share_proxy)
             || matches!(spec.kind, ForwardKind::Local | ForwardKind::Remote)
                 && (spec.target == 0 || spec.host.is_empty())
         {
@@ -114,13 +121,16 @@ impl Forwards {
             return Some(Event::ForwardStopped(id, Some(msg.into())));
         }
         let (stop, cancel) = oneshot::channel();
-        let task = self.tasks.spawn(self.context.clone().run(id, spec, cancel));
+        let task = self
+            .tasks
+            .spawn(self.context.clone().run(id, spec, share_proxy, cancel));
         self.rules.insert(
             task.id(),
             Rule {
                 id,
                 remote,
                 port,
+                share_proxy,
                 stop: Some(stop),
             },
         );
@@ -144,7 +154,13 @@ impl Forwards {
                     Some(Event::ForwardStopped(rule.id, reason))
                 }
                 msg = input.recv() => match msg {
-                    Some(Input::Forward(id, spec)) => self.start(id, spec),
+                    Some(Input::Forward(id, spec)) => self.start(id, spec, false),
+                    Some(Input::ShareProxy(id, target, port)) => self.start(id, ForwardSpec {
+                        kind: ForwardKind::Remote,
+                        port,
+                        host: LOOPBACK.into(),
+                        target,
+                    }, true),
                     Some(Input::StopForward(id)) => {
                         if let Some(rule) = self.rules.values_mut().find(|r| r.id == id)
                             && let Some(stop) = rule.stop.take()
@@ -214,25 +230,57 @@ impl Context {
         }
     }
 
-    async fn run(self, id: u64, spec: ForwardSpec, mut stop: oneshot::Receiver<()>) -> Result<()> {
+    async fn run(
+        self,
+        id: u64,
+        spec: ForwardSpec,
+        share_proxy: bool,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<()> {
         let remote = spec.kind == ForwardKind::Remote;
-        let port = u32::from(spec.port);
+        let mut port = spec.port;
         let listener = if remote {
-            // If cancellation races server confirmation, send a matching
-            // cancellation on the same ordered transport before reusing port.
-            tokio::select! {
-                result = timeout(NETWORK, self.session.tcpip_forward(LOOPBACK, port)) => match result {
-                    Ok(Ok(_)) => (),
-                    Ok(Err(_)) => return Err("远程端口被占用或服务器禁止转发".into()),
-                    Err(_) => {
-                        self.cancel_remote(port).await?;
-                        return Err("请求远程转发超时".into());
-                    }
-                },
-                _ = &mut stop => return self.cancel_remote(port).await,
+            let _change = tokio::select! {
+                biased;
+                _ = &mut stop => return Ok(()),
+                guard = self.remote_change.lock() => guard,
+            };
+            if self.routes.0.lock().unwrap().contains_key(&port) {
+                return Err("该远程监听端口已被当前会话占用".into());
+            }
+            // A stop racing an allocation must await the bounded reply.
+            // Cancelling port zero would not release the assigned listener.
+            let requested = u32::from(port);
+            match timeout(NETWORK, self.session.tcpip_forward(LOOPBACK, requested)).await {
+                Ok(Ok(assigned)) if requested == 0 => {
+                    port = u16::try_from(assigned)
+                        .ok()
+                        .filter(|p| *p != 0)
+                        .ok_or("服务器未返回有效的代理端口，请断开 SSH 以释放监听")?;
+                }
+                // A fixed-port success normally has no payload (reported as 0).
+                // Never redirect the shell to a different or unconfirmed port.
+                Ok(Ok(assigned)) if share_proxy && assigned != 0 && assigned != requested => {
+                    self.cancel_remote(requested).await?;
+                    return Err("服务器确认的监听端口与指定端口不符".into());
+                }
+                Ok(Ok(_)) => (),
+                Ok(Err(_)) => return Err("远程端口被占用或服务器禁止转发".into()),
+                Err(_) if requested == 0 => {
+                    return Err("分配远程代理端口超时，请断开 SSH 以释放可能的监听".into());
+                }
+                Err(_) => {
+                    self.cancel_remote(requested).await?;
+                    return Err("请求远程转发超时".into());
+                }
             }
             let (tx, rx) = mpsc::channel(4);
-            self.routes.0.lock().unwrap().insert(spec.port, tx);
+            // Never replace or cancel another live rule on a duplicate reply.
+            let mut routes = self.routes.0.lock().unwrap();
+            let std::collections::hash_map::Entry::Vacant(slot) = routes.entry(port) else {
+                return Err("服务器分配的代理端口与已有转发冲突".into());
+            };
+            slot.insert(tx);
             Listener::Remote(rx)
         } else {
             let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, spec.port))
@@ -247,25 +295,32 @@ impl Context {
                 })?;
             Listener::Local(socket)
         };
-        let result = self.listen(id, &spec, listener, stop).await;
+        let ready = if share_proxy {
+            Event::ProxyForwarded(id, port)
+        } else {
+            Event::Forwarded(id)
+        };
+        let result = self.listen(ready, &spec, listener, stop).await;
         if remote {
-            self.routes.0.lock().unwrap().remove(&spec.port);
-            self.cancel_remote(port).await?;
+            let _change = self.remote_change.lock().await;
+            self.routes.0.lock().unwrap().remove(&port);
+            self.cancel_remote(u32::from(port)).await?;
         }
         result
     }
 
     async fn listen(
         &self,
-        id: u64,
+        ready: Event,
         spec: &ForwardSpec,
         mut listener: Listener,
         mut stop: oneshot::Receiver<()>,
     ) -> Result<()> {
-        self.events
-            .send(Event::Forwarded(id))
-            .await
-            .map_err(|_| CANCELLED.to_owned())?;
+        tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(()),
+            sent = self.events.send(ready) => sent.map_err(|_| CANCELLED.to_owned())?,
+        }
         let mut streams = JoinSet::new();
         loop {
             tokio::select! {

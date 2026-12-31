@@ -246,6 +246,7 @@ fn appearance(s: &mut Scene, l: Layout, x: f32, y: f32) {
                 mono: false,
                 bold: true,
                 terminal: false,
+                centered: false,
             },
         );
         if selected {
@@ -606,7 +607,9 @@ mod tests {
                 let mut s = frame(
                     l,
                     Chrome {
+                        first_tab: None,
                         preview_phase: Some(0.),
+                        share: ShareBadge::Off,
                         forwards: 0,
                         tabs: &[],
                         active_tab: 0,

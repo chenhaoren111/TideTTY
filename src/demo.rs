@@ -9,6 +9,9 @@ pub const FG: u32 = 0xdce4f2;
 pub const DIM: u32 = 0x8a9ab2;
 pub const LILAC: u32 = 0xc2a5ff;
 pub const RED: u32 = 0xf48c9c;
+const LINE_LIMIT: usize = 256;
+const INPUT_LIMIT: usize = 4096;
+const ROW_LIMIT: usize = 64;
 pub struct Demo {
     pub buffer: Vec<Line>,
     pub input: String,
@@ -61,10 +64,36 @@ impl Demo {
         ])
     }
     pub fn write(&mut self, s: &str) {
-        let available = 256usize.saturating_sub(self.input.chars().count());
+        let tail = self
+            .input
+            .rsplit_once('\n')
+            .map_or(self.input.as_str(), |(_, s)| s);
+        let available = LINE_LIMIT
+            .saturating_sub(tail.chars().count())
+            .min(INPUT_LIMIT.saturating_sub(self.input.chars().count()));
         self.input
             .extend(s.chars().filter(|c| !c.is_control()).take(available));
         self.offset = 0;
+    }
+    /// Stage the entire normalized clipboard block before changing the prompt.
+    /// Nothing is interpreted until the user presses Enter in this offline tab.
+    pub fn paste(&mut self, normalized: &str) -> Result<(), &'static str> {
+        let (mut rows, mut column) = (1, 0);
+        for (i, c) in self.input.chars().chain(normalized.chars()).enumerate() {
+            match c {
+                '\n' => {
+                    rows += 1;
+                    column = 0;
+                }
+                _ => column += 1,
+            }
+            if i >= INPUT_LIMIT || rows > ROW_LIMIT || column > LINE_LIMIT {
+                return Err("离线输入最多 64 行、4096 个字符，每行最多 256 个字符，未粘贴");
+            }
+        }
+        self.input.push_str(normalized);
+        self.offset = 0;
+        Ok(())
     }
     pub fn key(&mut self, key: &str, ctrl: bool) {
         self.offset = 0;
@@ -94,15 +123,17 @@ impl Demo {
                     .unwrap_or_default();
             }
             ("enter" | "return", _) => {
-                let cmd = std::mem::take(&mut self.input);
-                if !cmd.trim().is_empty() {
-                    self.history.push(cmd.clone());
-                    if self.history.len() > 80 {
-                        self.history.remove(0);
+                let block = std::mem::take(&mut self.input);
+                for cmd in block.strip_suffix('\n').unwrap_or(&block).split('\n') {
+                    if !cmd.trim().is_empty() {
+                        self.history.push(cmd.to_owned());
+                        if self.history.len() > 80 {
+                            self.history.remove(0);
+                        }
                     }
+                    self.run(cmd);
                 }
                 self.history_index = self.history.len();
-                self.run(&cmd);
             }
             _ => {}
         }
@@ -190,5 +221,40 @@ mod tests {
         let mut d = Demo::new();
         d.write(&"中".repeat(600));
         assert_eq!(width(&d.input), 512);
+    }
+
+    #[test]
+    fn multiline_demo_paste_is_editable_before_simulated_submit() {
+        let mut d = Demo::new();
+        d.run("clear");
+        d.write("cd ");
+        d.paste("demo-app\n\n\tpwd\n  echo 第一行!\n").unwrap();
+        d.key("backspace", false);
+        d.key("backspace", false);
+        assert_eq!(d.input, "cd demo-app\n\n\tpwd\n  echo 第一行");
+        assert!(!d.at_project && d.buffer.is_empty());
+        d.key("enter", false);
+        assert!(d.input.is_empty() && d.at_project);
+        assert_eq!(d.buffer[5].0[0].1, "/home/guest/work/demo-app");
+        assert_eq!(d.buffer[8].0[0].1, "第一行");
+        d.key("up", false);
+        assert_eq!(d.input, "  echo 第一行");
+    }
+
+    #[test]
+    fn demo_rejects_oversized_paste_without_partial_input() {
+        let mut d = Demo::new();
+        d.write("x");
+        assert!(d.paste(&"文".repeat(LINE_LIMIT)).is_err());
+        assert!(d.paste(&"\n".repeat(ROW_LIMIT)).is_err());
+        assert!(
+            d.paste(&format!("\n{}", "字".repeat(255)).repeat(16))
+                .is_err()
+        );
+        assert_eq!(d.input, "x");
+        d.paste(&"文".repeat(LINE_LIMIT - 1)).unwrap();
+        d.paste("\n").unwrap();
+        d.write("y");
+        assert!(d.input.ends_with("\ny"));
     }
 }

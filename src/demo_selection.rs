@@ -145,7 +145,7 @@ impl DemoSelection {
 mod tests {
     use super::*;
     use crate::demo::{Line, MINT};
-    use crate::design::{Shape, welcome_selected};
+    use crate::design::{Shape, demo_scroll_limit, welcome_selected};
 
     fn demo(output: &[&str]) -> (Layout, Demo, DemoSelection) {
         let l = Layout::new(1100., 760., 1.);
@@ -231,5 +231,25 @@ mod tests {
         sel.begin(l, &d, 4, first, false, 2);
         sel.extend(0, first, false);
         assert_eq!(sel.selected_text().as_deref(), Some("one two"));
+    }
+
+    #[test]
+    fn pasted_demo_input_keeps_hard_breaks_across_wraps_and_scroll() {
+        let (mut l, mut d, mut sel) = demo(&[]);
+        l.cols = 10;
+        l.rows = 3;
+        d.paste("echo ok\n\n  示例abcde\n").unwrap();
+        let grid = demo_rows(l, &d);
+        assert_eq!(grid.lines.len(), 7);
+        assert_eq!(grid.start, 4);
+        assert_eq!(demo_scroll_limit(l, &d), grid.start);
+        // Last three displayed rows are the wrapped indented line and a blank.
+        sel.begin(l, &d, 0, 0, false, 1);
+        sel.extend(0, 2, false);
+        assert_eq!(sel.selected_text().as_deref(), Some("  示例abcde\n"));
+        d.offset = grid.start;
+        assert_eq!(demo_rows(l, &d).start, 0);
+        sel.begin(l, &d, 2, 2, false, 3);
+        assert!(sel.selected_text().unwrap().ends_with("echo ok"));
     }
 }

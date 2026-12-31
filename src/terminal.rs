@@ -1,5 +1,6 @@
 //! The terminal owns the VT parser and screen, but never the connection or the clipboard.
 //! Each SSH session needs a fresh Terminal so partially received sequences cannot leak.
+use gpui::SharedString;
 use std::{sync::mpsc, time::Instant};
 
 use crate::{
@@ -9,7 +10,7 @@ use crate::{
 use alacritty_terminal::{
     Term,
     event::{Event, EventListener},
-    grid::{Dimensions, Scroll},
+    grid::{Dimensions, Indexed, Row, Scroll},
     index::{Column, Line, Point, Side},
     selection::{Selection, SelectionType},
     term::{
@@ -18,14 +19,16 @@ use alacritty_terminal::{
         color::Colors,
         point_to_viewport, viewport_to_point,
     },
-    vte::ansi::{Color, CursorShape, Processor, Rgb},
+    vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb},
 };
 
 mod activity;
 mod inline;
 mod media;
 mod path;
+mod wheel;
 pub use path::PathHit;
+pub(crate) use wheel::WheelMode;
 pub const INLINE_ROWS: usize = 8;
 
 struct Palette {
@@ -70,7 +73,7 @@ pub struct Run {
     /// Zero-based column and width in terminal cells, not bytes or glyphs.
     pub col: usize,
     pub cells: usize,
-    pub text: String,
+    pub text: SharedString,
     pub fg: u32,
     pub bg: u32,
     pub bold: bool,
@@ -162,9 +165,35 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        self.term.resize(Size::new(cols, rows));
+        let size = Size::new(cols, rows);
+        self.reserve_history_width(size.columns);
+        self.term.resize(size);
         self.activity.invalidate();
         self.clear_evicted_selection();
+    }
+
+    // Alacritty grows each row with Vec::resize_with. Even a single extra
+    // column can double all 10,000 allocations. Give long histories smaller
+    // growth steps while leaving actual reflow (and the cursor) to Alacritty.
+    fn reserve_history_width(&mut self, columns: usize) {
+        let grid = self.term.grid_mut();
+        if columns <= grid.columns() || grid.history_size() <= grid.screen_lines() {
+            return;
+        }
+
+        for line in grid.topmost_line().0..0 {
+            let row = &mut grid[Line(line)];
+            let len = row.len();
+            // Taking the entire prefix moves the original Vec without cloning
+            // cells. Keep its length unchanged so wrapped lines reflow normally.
+            let mut cells = row.front_split_off(len);
+            if columns > cells.capacity() {
+                let target = columns.max(len + len / 4);
+                cells.reserve_exact(target - len);
+            }
+            // Row's occupied count is an upper bound used on the next reset.
+            *row = Row::from_vec(cells, len);
+        }
     }
 
     /// Use the same parser across packets. It buffers partial UTF-8, CSI, and OSC input.
@@ -266,6 +295,55 @@ impl Terminal {
         self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
+    /// Examine only the live cursor row, never the scrollback viewport. Do not
+    /// submit shell commands to full-screen programs, a password prompt or an
+    /// unfinished command. Unsupported prompt formats fail closed.
+    pub fn shell_prompt(&self) -> bool {
+        let mode = self.term.mode();
+        if mode.intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE)
+            || !mode.contains(TermMode::SHOW_CURSOR)
+            || self.activity.in_codex()
+            || self.codex_busy()
+            || self.sync_deadline().is_some()
+        {
+            return false;
+        }
+        let grid = self.term.grid();
+        let p = grid.cursor.point;
+        let row = &grid[p.line][..];
+        let (before, after) = row.split_at(p.column.0);
+        if after.iter().any(|cell| cell.c != ' ') || !before.last().is_some_and(|c| c.c == ' ') {
+            return false;
+        }
+        let mut chars = before
+            .iter()
+            .rev()
+            .map(|cell| visible_glyph(cell).0)
+            .skip_while(|c| *c == ' ');
+        let suffix = chars.next();
+        match suffix {
+            Some('❯') => mode.contains(TermMode::BRACKETED_PASTE),
+            Some('$' | '#' | '%') => match chars.next() {
+                None => true,
+                Some(c) if c.is_whitespace() => mode.contains(TermMode::BRACKETED_PASTE),
+                Some(c) if c.is_ascii_digit() && suffix == Some('%') => false,
+                Some(c) => {
+                    matches!(c, ']' | ')' | '~' | '/')
+                        || before.iter().any(|cell| cell.c == '@')
+                        || mode.contains(TermMode::BRACKETED_PASTE)
+                        || ["bash-", "sh-", "zsh-"].iter().any(|prefix| {
+                            before
+                                .iter()
+                                .take(prefix.len())
+                                .map(|cell| cell.c)
+                                .eq(prefix.chars())
+                        })
+                }
+            },
+            _ => false,
+        }
+    }
+
     /// Convert the mouse position into scrollback coordinates. A double-width
     /// glyph has a single left and right edge, even though it spans two cells.
     fn selection_anchor(&self, col: usize, row: usize, right_half: bool) -> (Point, Side) {
@@ -345,20 +423,39 @@ impl Terminal {
     /// its native range, but copy the same visible glyphs we draw on screen.
     pub fn selected_text(&self) -> Option<String> {
         let range = self.term.selection.as_ref()?.to_range(&self.term)?;
+        let text = self.text_between(range.start, range.end);
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    pub fn visible_text(&self) -> String {
+        let grid = self.term.grid();
+        let offset = grid.display_offset();
+        let first = viewport_to_point(offset, Point::new(0, Column(0)));
+        let last = viewport_to_point(
+            offset,
+            Point::new(grid.screen_lines() - 1, grid.last_column()),
+        );
+        let mut text = self.text_between(first, last);
+        // Only whole-screen copies discard unused rows below the prompt.
+        text.truncate(text.trim_end().len());
+        text
+    }
+
+    fn text_between(&self, start: Point, finish: Point) -> String {
         let grid = self.term.grid();
         let mut text = String::new();
-        for line in (range.start.line.0..=range.end.line.0).map(Line) {
+        for line in (start.line.0..=finish.line.0).map(Line) {
             let row = &grid[line];
-            let mut first = if line == range.start.line {
-                range.start.column.0
+            let mut first = if line == start.line {
+                start.column.0
             } else {
                 0
             };
             if first > 0 && row[Column(first)].flags.contains(Flags::WIDE_CHAR_SPACER) {
                 first -= 1;
             }
-            let end = if line == range.end.line {
-                range.end.column.0 + 1
+            let end = if line == finish.line {
+                finish.column.0 + 1
             } else {
                 grid.columns()
             };
@@ -377,12 +474,11 @@ impl Terminal {
                     text.push(' ');
                 }
             }
-            if line != range.end.line && !row[grid.last_column()].flags.contains(Flags::WRAPLINE) {
+            if line != finish.line && !row[grid.last_column()].flags.contains(Flags::WRAPLINE) {
                 text.push('\n');
             }
         }
-        text.truncate(text.trim_end_matches('\n').len());
-        (!text.trim().is_empty()).then_some(text)
+        text
     }
 
     /// Build just the visible rows. Fixed-width ASCII can be shaped as a single run.
@@ -394,67 +490,93 @@ impl Terminal {
             .filter(|p| view.cursor.shape != CursorShape::Hidden && p.line < rows)
             .map(|p| (p.column.0, p.line));
         let mut lines: Vec<Vec<Run>> = vec![Vec::new(); rows];
-        let mut previous_ascii = false;
-        for entry in view.display_iter {
-            let Some(p) = point_to_viewport(view.display_offset, entry.point) else {
-                continue;
-            };
-            let Some(row) = lines.get_mut(p.line) else {
-                continue;
-            };
-            let cell = entry.cell;
-            let flags = cell.flags;
-            if flags.contains(Flags::WIDE_CHAR_SPACER) {
-                continue;
-            }
-            let width = if flags.contains(Flags::WIDE_CHAR) {
-                2
-            } else {
-                1
-            };
-            let mut fg = resolve(cell.fg, view.colors, self.palette);
-            let mut bg = resolve(cell.bg, view.colors, self.palette);
-            if flags.contains(Flags::DIM) {
-                fg = dim(fg, self.palette);
-            }
-            if flags.contains(Flags::INVERSE) {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-            if view.selection.is_some_and(|range| {
-                range.contains_cell(&entry, view.cursor.point, CursorShape::Beam)
-            }) {
-                fg = self.palette.fg;
-                bg = self.selection_bg;
-            }
-            let bold = flags.contains(Flags::BOLD);
-            let (ch, combining) = visible_glyph(cell);
-            let ascii = width == 1 && ch.is_ascii() && combining.is_empty();
-            let col = p.column.0;
-            if previous_ascii
-                && ascii
-                && let Some(last) = row.last_mut()
-                && last.col + last.cells == col
-                && (last.fg, last.bg, last.bold) == (fg, bg, bold)
-            {
-                last.cells += 1;
-                last.text.push(ch);
-            } else {
-                let mut text = String::new();
-                text.push(ch);
-                text.extend(combining.iter().copied());
-                if ch == ' ' && width == 2 {
-                    text.push(' ');
+        // Keep one scratch buffer for the entire frame. Short runs (including
+        // individual wide glyphs) fit inline in the text shaper's SharedString.
+        let mut text = String::new();
+        let trim_padding =
+            view.selection.is_none() && view.colors[NamedColor::Background as usize].is_none();
+        for (y, row) in lines.iter_mut().enumerate() {
+            let line = Line(y as i32 - view.display_offset as i32);
+            let mut cells = &self.term.grid()[line][..];
+            // Most log lines end in untouched cells. Don't build and then
+            // discard their strings. Selection and OSC 11 can color blanks.
+            if trim_padding {
+                while let Some((last, rest)) = cells.split_last() {
+                    if last.c != ' '
+                        || !last.flags.is_empty()
+                        || last.extra.is_some()
+                        || last.bg != Color::Named(NamedColor::Background)
+                    {
+                        break;
+                    }
+                    cells = rest;
                 }
-                row.push(Run {
-                    col,
-                    cells: width,
-                    text,
-                    fg,
-                    bg,
-                    bold,
-                });
             }
-            previous_ascii = ascii;
+            let mut previous_ascii = false;
+            for (col, cell) in cells.iter().enumerate() {
+                let flags = cell.flags;
+                if flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                let width = if flags.contains(Flags::WIDE_CHAR) {
+                    2
+                } else {
+                    1
+                };
+                let mut fg = resolve(cell.fg, view.colors, self.palette);
+                let mut bg = resolve(cell.bg, view.colors, self.palette);
+                if flags.contains(Flags::DIM) {
+                    fg = dim(fg, self.palette);
+                }
+                if flags.contains(Flags::INVERSE) {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if view.selection.is_some_and(|range| {
+                    let entry = Indexed {
+                        point: Point::new(line, Column(col)),
+                        cell,
+                    };
+                    range.contains_cell(&entry, view.cursor.point, CursorShape::Beam)
+                }) {
+                    fg = self.palette.fg;
+                    bg = self.selection_bg;
+                }
+                let bold = flags.contains(Flags::BOLD);
+                let (ch, combining) = visible_glyph(cell);
+                let ascii = width == 1 && ch.is_ascii() && combining.is_empty();
+                if previous_ascii
+                    && ascii
+                    && let Some(last) = row.last_mut()
+                    && last.col + last.cells == col
+                    && (last.fg, last.bg, last.bold) == (fg, bg, bold)
+                {
+                    last.cells += 1;
+                    text.push(ch);
+                } else {
+                    if let Some(last) = row.last_mut() {
+                        last.text = SharedString::from(text.as_str());
+                        text.clear();
+                    }
+                    text.push(ch);
+                    text.extend(combining.iter().copied());
+                    if ch == ' ' && width == 2 {
+                        text.push(' ');
+                    }
+                    row.push(Run {
+                        col,
+                        cells: width,
+                        text: SharedString::default(),
+                        fg,
+                        bg,
+                        bold,
+                    });
+                }
+                previous_ascii = ascii;
+            }
+            if let Some(last) = row.last_mut() {
+                last.text = SharedString::from(text.as_str());
+                text.clear();
+            }
         }
         // Trim only invisible trailing padding. Spaces with a background still paint cells.
         for line in &mut lines {
@@ -463,8 +585,10 @@ impl Terminal {
                     break;
                 }
                 let len = last.text.trim_end_matches(' ').len();
-                last.cells -= last.text.len() - len;
-                last.text.truncate(len);
+                if len != last.text.len() {
+                    last.cells -= last.text.len() - len;
+                    last.text = SharedString::from(&last.text[..len]);
+                }
                 if len != 0 {
                     break;
                 }
@@ -654,6 +778,95 @@ mod tests {
     }
 
     #[test]
+    fn blank_padding_preserves_background_overrides_and_selection() {
+        let mut term = Terminal::new(12, 3);
+        term.feed(b"x\x1b[48;2;1;2;3m  \x1b[0m");
+        let screen = term.screen();
+        assert_eq!(line(&screen, 0), "x  ");
+        assert_eq!(screen.lines[0][1].bg, 0x010203);
+        assert!(screen.lines[1].is_empty());
+        term.begin_selection(4, 1, false, 1);
+        term.extend_selection(8, 1, true);
+        let screen = term.screen();
+        let marked = screen.lines[1].last().unwrap();
+        assert_eq!(
+            (marked.col, marked.cells, marked.bg),
+            (4, 5, term.selection_bg)
+        );
+        term.clear_selection();
+        term.feed(b"\x1b]11;rgb:12/34/56\x07");
+        let screen = term.screen();
+        assert_eq!(screen.lines[1][0].bg, 0x123456);
+        assert_eq!(screen.lines[1][0].cells, 12);
+        term.feed(b"\x1b]111\x07");
+        assert!(term.screen().lines[1].is_empty());
+    }
+
+    #[test]
+    fn growing_full_scrollback_retains_all_lines_without_doubling_each_row() {
+        let mut term = Terminal::new(24, 4);
+        for n in 0..10_004 {
+            term.feed(format!("{n:05}\r\n").as_bytes());
+        }
+        term.resize(25, 4);
+        assert_eq!(term.term.grid().history_size(), 10_000);
+        term.scroll(10_000);
+        assert_eq!(line(&term.screen(), 0), "00001");
+        term.bottom();
+        assert_eq!(line(&term.screen(), 2), "10003");
+        let row = &mut term.term.grid_mut()[Line(-1)];
+        let cells = row.front_split_off(row.len());
+        assert!((25..48).contains(&cells.capacity()));
+    }
+
+    #[test]
+    fn history_growth_matches_native_reflow_and_recycled_rows() {
+        let mut term = Terminal::new(16, 4);
+        let mut reference = Terminal::new(16, 4);
+        let data = "\x1b[32mtest中e\u{301}\x1b[0m 1234567890中文\r\n".repeat(100);
+        for (cols, rows) in [(19, 6), (20, 5), (12, 4), (27, 7), (29, 4)] {
+            for t in [&mut term, &mut reference] {
+                t.feed(data.as_bytes());
+                t.scroll(25);
+            }
+            term.resize(cols, rows);
+            reference.term.resize(Size::new(cols, rows));
+            let (a, b) = (term.term.grid(), reference.term.grid());
+            assert_eq!(a.cursor.point, b.cursor.point);
+            assert_eq!(a.display_offset(), b.display_offset());
+            assert_eq!(a.history_size(), b.history_size());
+            for y in a.topmost_line().0..=a.bottommost_line().0 {
+                assert_eq!(a[Line(y)], b[Line(y)]);
+            }
+        }
+        for t in [&mut term, &mut reference] {
+            t.bottom();
+            t.feed("a\r\n".repeat(10_100).as_bytes());
+            t.scroll(10_000);
+            assert_eq!(line(&t.screen(), 0), "a");
+        }
+    }
+
+    #[test]
+    fn mixed_runs_preserve_styles_combining_marks_and_row_boundaries() {
+        let mut term = Terminal::new(76, 4);
+        let message = "123456789012345678901234567890";
+        term.feed(
+            format!("{message}中\x1b[1;31m中\x1b[0me\u{301}  \r\n\r\n中{message}").as_bytes(),
+        );
+        let screen = term.screen();
+        assert_eq!(line(&screen, 0), format!("{message}中中e\u{301}"));
+        assert!(screen.lines[1].is_empty());
+        assert_eq!(line(&screen, 2), format!("中{message}"));
+        let runs = &screen.lines[0];
+        assert_eq!(runs.len(), 4);
+        assert!(!runs[1].bold && runs[2].bold);
+        assert_ne!(runs[1].fg, runs[2].fg);
+        assert_eq!((runs[3].col, runs[3].cells), (34, 1));
+        assert_eq!(screen.lines[2][1].col, 2);
+    }
+
+    #[test]
     fn tabs_use_grid_stops_not_font_layout() {
         let mut term = Terminal::new(20, 3);
         term.feed(b"a\tb");
@@ -716,6 +929,27 @@ mod tests {
         assert!(!term.has_selection());
         term.extend_selection(1, 0, false);
         assert!(term.selected_text().is_none());
+    }
+
+    #[test]
+    fn multiline_copy_distinguishes_soft_wraps_selected_blanks_and_unused_rows() {
+        let mut term = Terminal::new(5, 6);
+        term.feed(b"abcdef\r\n\r\n  XY\r\n");
+        for (start, end) in [((0, 0), (1, 4)), ((1, 4), (0, 0))] {
+            term.begin_selection(start.0, start.1, false, 1);
+            term.extend_selection(end.0, end.1, false);
+            assert_eq!(term.selected_text().as_deref(), Some("abcdef\n\n  XY\n"));
+            assert_eq!(term.visible_text(), "abcdef\n\n  XY");
+        }
+    }
+
+    #[test]
+    fn whole_screen_copy_follows_viewport_and_masks_hidden_text() {
+        let mut term = Terminal::new(20, 3);
+        term.feed(b"one\r\na\x1b[8msecret\x1b[0mz\r\nthree\r\nfour");
+        assert_eq!(term.visible_text(), "a      z\nthree\nfour");
+        term.scroll(1);
+        assert_eq!(term.visible_text(), "one\na      z\nthree");
     }
 
     #[test]

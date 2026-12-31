@@ -5889,7 +5889,7 @@ dependencies = [
 
 [[package]]
 name = "tidetty"
-version = "0.1.21-alpha.1"
+version = "0.1.31-alpha.1"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",

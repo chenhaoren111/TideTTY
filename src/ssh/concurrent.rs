@@ -1,5 +1,5 @@
 //! In-memory russh peers echo PTY bytes and serve synthetic directory listings.
-//! Only port-forwarding tests open sockets, exclusively on IPv4 loopback.
+//! Port forwarding and transport loss use sockets exclusively on IPv4 loopback.
 use super::*;
 use crate::{
     files::{Browser, Operation, Update},
@@ -22,8 +22,10 @@ mod forwarding;
 
 type Endpoint = Arc<std::sync::Mutex<Option<(u32, server::Handle)>>>;
 
+#[derive(Default)]
 struct Echo {
     remote: Endpoint,
+    port_gate: Option<Arc<tokio::sync::Notify>>,
     pty: Option<ChannelId>,
     name: &'static str,
     counts: Arc<SftpCounts>,
@@ -150,8 +152,26 @@ impl server::Handler for Echo {
         port: &mut u32,
         session: &mut server::Session,
     ) -> Handled<bool> {
-        if self.name == "ports" && address == "127.0.0.1" && *port == 9900 {
+        if address == "127.0.0.1"
+            && *port == 0
+            && let Some(gate) = &self.port_gate
+        {
+            *port = 9902;
             *self.remote.lock().unwrap() = Some((*port, session.handle()));
+            gate.notified().await;
+            return Ok(true);
+        }
+        if self.name == "ports" && address == "127.0.0.1" && matches!(*port, 9900 | 9903 | 0) {
+            // Deliberately return the same allocation even when a fixed
+            // listener already exists, to exercise duplicate-reply handling.
+            if *port == 0 {
+                *port = 9900;
+            }
+            *self.remote.lock().unwrap() = Some((*port, session.handle()));
+            return Ok(true);
+        }
+        if address == "127.0.0.1" && *port == 0 && self.name == "invalid-port" {
+            *port = 65536;
             return Ok(true);
         }
         Ok(false)
@@ -234,6 +254,7 @@ impl server::Handler for Echo {
 
 struct Peer {
     remote: Endpoint,
+    port_gate: Option<Arc<tokio::sync::Notify>>,
     counts: Arc<SftpCounts>,
     tx: mpsc::Sender<Input>,
     rx: mpsc::Receiver<Event>,
@@ -283,8 +304,10 @@ impl Peer {
         let (tx, input) = mpsc::channel(8);
         let counts = Arc::new(SftpCounts::default());
         let remote = Endpoint::default();
+        let port_gate = (name == "delayed-port").then(|| Arc::new(tokio::sync::Notify::new()));
         let echo = Echo {
             remote: remote.clone(),
+            port_gate: port_gate.clone(),
             pty: None,
             name,
             counts: counts.clone(),
@@ -331,6 +354,7 @@ impl Peer {
         });
         Self {
             remote,
+            port_gate,
             counts,
             tx,
             rx,
@@ -421,6 +445,235 @@ impl Peer {
         self.send(Input::Close).await;
         assert_eq!(self.task.await.unwrap().unwrap(), "会话已关闭");
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shared_proxy_routes_only_the_allocated_loopback_port_and_releases_it() {
+    check_shared_proxy(0, 9900).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shared_proxy_uses_the_requested_remote_port_without_falling_back() {
+    check_shared_proxy(9903, 9903).await;
+}
+
+async fn check_shared_proxy(requested: u16, expected: u16) {
+    use crate::protocol::{ForwardKind::Remote, ForwardSpec};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    const LOCAL: &str = "127.0.0.1";
+    timeout(Duration::from_secs(5), async {
+        let mut peer = Peer::start("ports", 72, true);
+        peer.check_identity().await;
+        peer.approve_and_login(None).await;
+        let target = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let local = target.local_addr().unwrap().port();
+        let manual = || {
+            ForwardSpec::parse(Remote, &expected.to_string(), LOCAL, &local.to_string()).unwrap()
+        };
+        if requested != 0 {
+            // This server denies 9901 but would accept an automatic allocation.
+            peer.send(Input::ShareProxy(5, local, 9901)).await;
+            assert!(matches!(
+                peer.next_event().await,
+                Event::ForwardStopped(5, Some(_))
+            ));
+            assert!(peer.remote.lock().unwrap().is_none());
+        }
+        peer.send(Input::ShareProxy(1, local, requested)).await;
+        assert!(matches!(
+            peer.next_event().await,
+            Event::ProxyForwarded(1, port) if port == expected
+        ));
+        let bound = u32::from(expected);
+        let handle = peer.remote.lock().unwrap().as_ref().unwrap().1.clone();
+        peer.send(Input::Forward(2, manual())).await;
+        assert!(matches!(
+            peer.next_event().await,
+            Event::ForwardStopped(2, Some(_))
+        ));
+        for (address, port, origin) in [
+            (LOCAL, 0, LOCAL),
+            (LOCAL, bound, "192.0.2.1"),
+            ("0.0.0.0", bound, LOCAL),
+        ] {
+            assert!(
+                handle
+                    .channel_open_forwarded_tcpip(address, port, origin, 1)
+                    .await
+                    .is_err()
+            );
+        }
+        let mut client = handle
+            .channel_open_forwarded_tcpip(LOCAL, bound, LOCAL, 1)
+            .await
+            .unwrap()
+            .into_stream();
+        let (mut proxy, _) = target.accept().await.unwrap();
+        client.write_all(&[5, 1, 0]).await.unwrap();
+        let mut greeting = [0; 3];
+        proxy.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+        proxy.write_all(&[5, 0]).await.unwrap();
+        let mut reply = [0; 2];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [5, 0]);
+        peer.send(Input::StopForward(1)).await;
+        assert!(matches!(
+            peer.next_event().await,
+            Event::ForwardStopped(1, None)
+        ));
+        assert!(peer.remote.lock().unwrap().is_none());
+        assert_eq!(proxy.read(&mut reply).await.unwrap(), 0);
+        assert!(
+            handle
+                .channel_open_forwarded_tcpip(LOCAL, bound, LOCAL, 1)
+                .await
+                .is_err()
+        );
+
+        // Neither a duplicate allocation nor a fixed request can displace
+        // or cancel a manual rule that now owns the same server-side port.
+        peer.send(Input::Forward(3, manual())).await;
+        assert!(matches!(peer.next_event().await, Event::Forwarded(3)));
+        peer.send(Input::ShareProxy(4, local, requested)).await;
+        assert!(matches!(
+            peer.next_event().await,
+            Event::ForwardStopped(4, Some(_))
+        ));
+        assert!(peer.remote.lock().unwrap().is_some());
+        peer.send(Input::StopForward(3)).await;
+        assert!(matches!(
+            peer.next_event().await,
+            Event::ForwardStopped(3, None)
+        ));
+        peer.send(Input::Data(b"pty".to_vec())).await;
+        peer.expect_data(b"ports:pty").await;
+        peer.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shared_proxy_rejects_invalid_or_denied_allocations_and_early_stop() {
+    timeout(Duration::from_secs(5), async {
+        for name in ["invalid-port", "denied", "ports"] {
+            let mut peer = Peer::start(name, 73, true);
+            peer.check_identity().await;
+            peer.approve_and_login(None).await;
+            peer.send(Input::ShareProxy(1, 0, 0)).await;
+            assert!(matches!(
+                peer.next_event().await,
+                Event::ForwardStopped(1, Some(_))
+            ));
+            peer.send(Input::ShareProxy(2, 7890, 0)).await;
+            if name == "ports" {
+                peer.send(Input::StopForward(2)).await;
+                assert!(matches!(
+                    peer.next_event().await,
+                    Event::ForwardStopped(2, None)
+                ));
+            } else {
+                assert!(matches!(
+                    peer.next_event().await,
+                    Event::ForwardStopped(2, Some(_))
+                ));
+            }
+            assert!(peer.remote.lock().unwrap().is_none());
+            peer.close().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shared_proxy_stop_during_allocation_waits_for_the_actual_port() {
+    timeout(Duration::from_secs(5), async {
+        let mut peer = Peer::start("delayed-port", 74, true);
+        peer.check_identity().await;
+        peer.approve_and_login(None).await;
+        peer.send(Input::ShareProxy(1, 7890, 0)).await;
+        while peer.remote.lock().unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+        peer.send(Input::StopForward(1)).await;
+        while peer.tx.capacity() != peer.tx.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+        peer.port_gate.as_ref().unwrap().notify_one();
+        assert!(matches!(
+            peer.next_event().await,
+            Event::ForwardStopped(1, None)
+        ));
+        assert!(peer.remote.lock().unwrap().is_none());
+        peer.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn lost_transport_ends_once_and_fresh_login_rejects_old_input() {
+    use tokio::net::{TcpListener, TcpStream};
+
+    timeout(Duration::from_secs(10), async {
+        // Use the real network worker so the final event and queue shutdown
+        // come from production code. Keep the endpoint and host key unchanged.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target = Profile::parse("127.0.0.1", &addr.port().to_string(), "retry", "").unwrap();
+        let key = keys::PrivateKey::from(Ed25519Keypair::from_seed(&[27; 32]));
+        let pin = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+        let mut config = server::Config::default();
+        config.keys.push(key);
+        let config = Arc::new(config);
+        let mut previous: Option<mpsc::Sender<Input>> = None;
+
+        for marker in ["first", "fresh"] {
+            let (events, mut rx) = mpsc::channel(8);
+            let (tx, input) = mpsc::channel(8);
+            let login = Login {
+                password: Some(Zeroizing::new("fixture-retry".into())),
+                remember: false,
+            };
+            let worker = start(target.clone(), 100, 40, Some(pin.clone()), login, input, events);
+            let (socket, _) = listener.accept().await.unwrap();
+            let socket = socket.into_std().unwrap();
+            let cutoff = socket.try_clone().unwrap();
+            let echo = Echo { name: "retry", ..Default::default() };
+            let _host = server::run_stream(config.clone(), TcpStream::from_std(socket).unwrap(), echo)
+                .await.unwrap();
+            loop {
+                match rx.recv().await {
+                    Some(Event::Status(_)) => continue,
+                    Some(Event::Connected) => break,
+                    _ => panic!("expected a new authenticated terminal"),
+                }
+            }
+            if let Some(old) = previous.take() {
+                assert!(old.send(Input::Data(b"stale".to_vec())).await.is_err());
+            }
+            assert!(tx.send(Input::Data(marker.as_bytes().to_vec())).await.is_ok());
+            assert!(matches!(rx.recv().await, Some(Event::Data(data)) if data == format!("retry:{marker}").as_bytes()));
+            if marker == "first" {
+                // No SSH EOF, channel close or exit status precedes network loss.
+                cutoff.shutdown(std::net::Shutdown::Both).unwrap();
+            } else {
+                assert!(tx.send(Input::Close).await.is_ok());
+            }
+            assert!(matches!(rx.recv().await, Some(Event::Disconnected(reason)) if !reason.is_empty()));
+            assert!(tx.is_closed());
+            assert!(rx.recv().await.is_none());
+            worker.join().unwrap();
+            previous = Some(tx);
+        }
+    })
+    .await
+    .expect("transport loss or fresh login stalled");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -583,6 +836,43 @@ async fn concurrent_password_sessions_keep_trust_input_output_and_close_independ
     })
     .await
     .expect("in-memory SSH sessions stalled");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn multiline_paste_crosses_ssh_packets_before_the_next_key() {
+    use std::fmt::Write;
+
+    timeout(Duration::from_secs(10), async {
+        let mut peer = Peer::start("paste", 20, true);
+        peer.check_identity().await;
+        peer.approve_and_login(None).await;
+
+        // Distinct 16-byte rows fill the paste limit. The opening bracket
+        // shifts a Chinese character across the 32 KiB packet boundary.
+        let mut text = String::new();
+        for i in 0..4096 {
+            write!(text, "\t {i:04}  中文\n\n").unwrap();
+        }
+        assert_eq!(text.len(), 64 * 1024);
+        let data = crate::protocol::paste_bytes(&text, true).unwrap();
+        peer.send(Input::Data(data)).await;
+        peer.send(Input::Data(vec![b'x'])).await;
+
+        // Echo prefixes each incoming SSH packet, not each UI input.
+        let framed = format!("\x1b[200~{text}\x1b[201~");
+        let packet = server::Config::default().maximum_packet_size as usize;
+        assert!(framed.len() > packet);
+        let mut expected = Vec::new();
+        for chunk in framed.as_bytes().chunks(packet) {
+            expected.extend_from_slice(b"paste:");
+            expected.extend_from_slice(chunk);
+        }
+        expected.extend_from_slice(b"paste:x");
+        peer.expect_data(&expected).await;
+        peer.close().await;
+    })
+    .await
+    .expect("in-memory multiline paste stalled");
 }
 
 #[tokio::test(flavor = "current_thread")]

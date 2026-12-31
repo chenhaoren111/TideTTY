@@ -1,6 +1,8 @@
 //! Decode one page off the UI thread. Only the BGRA buffer crosses back to GPUI.
 //! Quartz receives bytes, never a URL, file path, PDF viewer or action handler.
 
+use std::sync::Arc;
+
 pub(crate) struct Frame {
     pub width: u32,
     pub height: u32,
@@ -9,7 +11,16 @@ pub(crate) struct Frame {
     pub bgra: Vec<u8>,
 }
 
+#[cfg(test)]
 pub(crate) fn render(bytes: &[u8], page: usize, max_edge: u32) -> Result<Frame, String> {
+    render_shared(&Arc::new(bytes.to_vec()), page, max_edge)
+}
+
+pub(crate) fn render_shared(
+    bytes: &Arc<Vec<u8>>,
+    page: usize,
+    max_edge: u32,
+) -> Result<Frame, String> {
     if bytes.is_empty() || bytes.len() > crate::files::PREVIEW_LIMIT || max_edge == 0 {
         return Err("文件为空或超过预览限制".into());
     }
@@ -27,7 +38,7 @@ pub(crate) fn render(bytes: &[u8], page: usize, max_edge: u32) -> Result<Frame, 
 
 #[cfg(target_os = "macos")]
 mod quartz {
-    use super::Frame;
+    use super::{Arc, Frame};
     use std::{ffi::c_void, ptr::null};
 
     type Result<T> = std::result::Result<T, &'static str>;
@@ -56,7 +67,6 @@ mod quartz {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFRelease(obj: Ref);
-        fn CFDataCreate(alloc: Ref, bytes: *const u8, size: isize) -> Ref;
         fn CFGetTypeID(obj: Ref) -> usize;
         fn CFNumberGetTypeID() -> usize;
         fn CFNumberGetValue(number: Ref, ty: isize, out: *mut i32) -> u8;
@@ -79,7 +89,7 @@ mod quartz {
 
     #[link(name = "ImageIO", kind = "framework")]
     unsafe extern "C" {
-        fn CGImageSourceCreateWithData(data: Ref, options: Ref) -> Ref;
+        fn CGImageSourceCreateWithDataProvider(provider: Ref, options: Ref) -> Ref;
         fn CGImageSourceGetType(source: Ref) -> Ref;
         fn CGImageSourceCopyPropertiesAtIndex(source: Ref, index: usize, options: Ref) -> Ref;
         fn CGImageSourceCreateThumbnailAtIndex(source: Ref, index: usize, options: Ref) -> Ref;
@@ -107,7 +117,12 @@ mod quartz {
         fn CGContextDrawImage(context: Ref, rect: Rect, image: Ref);
         fn CGImageGetWidth(image: Ref) -> usize;
         fn CGImageGetHeight(image: Ref) -> usize;
-        fn CGDataProviderCreateWithCFData(data: Ref) -> Ref;
+        fn CGDataProviderCreateWithData(
+            info: *mut c_void,
+            data: Ref,
+            size: usize,
+            release: unsafe extern "C" fn(*mut c_void, Ref, usize),
+        ) -> Ref;
         fn CGPDFDocumentCreateWithProvider(provider: Ref) -> Ref;
         fn CGPDFDocumentIsUnlocked(document: Ref) -> bool;
         fn CGPDFDocumentGetNumberOfPages(document: Ref) -> usize;
@@ -145,29 +160,58 @@ mod quartz {
         }
     }
 
-    pub(super) fn decode(bytes: &[u8], index: usize, edge: u32) -> Result<Frame> {
-        // CFData owns a copy so a decoder cannot outlive borrowed Rust bytes.
-        // SAFETY: bytes is readable for its entire length, bounded by PREVIEW_LIMIT.
-        let data = unsafe {
-            Owned::take(
-                CFDataCreate(null(), bytes.as_ptr(), bytes.len() as isize),
-                DRAW_FAILED,
-            )?
-        };
-        if bytes.starts_with(b"%PDF-") {
-            pdf(&data, index, edge)
-        } else if index != 0 {
-            Err(BAD_PAGE)
-        } else {
-            image(&data, edge)
+    fn provider(bytes: &Arc<Vec<u8>>) -> Result<Owned> {
+        unsafe extern "C" fn release(info: *mut c_void, _: Ref, _: usize) {
+            // SAFETY: info is exactly one strong reference transferred below.
+            // Quartz may release it on any thread after the viewer has closed.
+            unsafe { drop(Arc::from_raw(info.cast::<Vec<u8>>())) }
+        }
+
+        let info = Arc::into_raw(Arc::clone(bytes)).cast_mut().cast();
+        // SAFETY: the extra Arc keeps the immutable Vec and its buffer alive
+        // until Quartz releases the provider, even if a decoder retains it.
+        unsafe {
+            let raw =
+                CGDataProviderCreateWithData(info, bytes.as_ptr().cast(), bytes.len(), release);
+            if raw.is_null() {
+                // No provider took ownership of the extra reference.
+                drop(Arc::from_raw(info.cast::<Vec<u8>>()));
+                return Err(DRAW_FAILED);
+            }
+            Owned::take(raw, DRAW_FAILED)
         }
     }
 
-    fn pdf(data: &Owned, index: usize, edge: u32) -> Result<Frame> {
+    #[test]
+    fn provider_owns_source_until_its_last_release() {
+        let bytes = Arc::new(super::tests::pdf());
+        let weak = Arc::downgrade(&bytes);
+        let first = provider(&bytes).unwrap();
+        let second = provider(&bytes).unwrap();
+        drop(bytes);
+        drop(first);
+        assert!(weak.upgrade().is_some());
+        let page = pdf(&second, 0, 100).unwrap();
+        drop(second);
+        assert!(weak.upgrade().is_none());
+        assert_eq!((page.width, page.height), (100, 60));
+    }
+
+    pub(super) fn decode(bytes: &Arc<Vec<u8>>, index: usize, edge: u32) -> Result<Frame> {
+        let source = provider(bytes)?;
+        if bytes.starts_with(b"%PDF-") {
+            pdf(&source, index, edge)
+        } else if index != 0 {
+            Err(BAD_PAGE)
+        } else {
+            image(&source, edge)
+        }
+    }
+
+    fn pdf(provider: &Owned, index: usize, edge: u32) -> Result<Frame> {
         // SAFETY: provider, document and its borrowed, one-based page stay live
         // until drawing finishes. Each invocation owns a separate document.
         unsafe {
-            let provider = Owned::take(CGDataProviderCreateWithCFData(data.0), BAD_PDF)?;
             let doc = Owned::take(CGPDFDocumentCreateWithProvider(provider.0), BAD_PDF)?;
             if !CGPDFDocumentIsUnlocked(doc.0) {
                 return Err("此 PDF 需要密码，无法预览");
@@ -229,11 +273,14 @@ mod quartz {
         }
     }
 
-    fn image(data: &Owned, edge: u32) -> Result<Frame> {
+    fn image(provider: &Owned, edge: u32) -> Result<Frame> {
         // SAFETY: the source and property dictionary outlive their borrowed
         // values. Only the first frame is decoded, and only to a bounded bitmap.
         unsafe {
-            let source = Owned::take(CGImageSourceCreateWithData(data.0, null()), BAD_IMAGE)?;
+            let source = Owned::take(
+                CGImageSourceCreateWithDataProvider(provider.0, null()),
+                BAD_IMAGE,
+            )?;
             let ty = CGImageSourceGetType(source.0);
             let mut name = [0u8; 64];
             const UTF8: u32 = 0x0800_0100;
@@ -405,6 +452,15 @@ pub(crate) mod tests {
     fn pixel(frame: &Frame, x: usize, y: usize) -> &[u8] {
         let start = (y * frame.width as usize + x) * 4;
         &frame.bgra[start..start + 4]
+    }
+
+    #[test]
+    fn failed_render_releases_source() {
+        for (data, page) in [(pdf(), 2), (b"not an image".to_vec(), 0)] {
+            let bytes = Arc::new(data);
+            assert!(render_shared(&bytes, page, 100).is_err());
+            assert_eq!(Arc::strong_count(&bytes), 1);
+        }
     }
 
     #[test]
