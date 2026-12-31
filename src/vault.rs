@@ -1,7 +1,10 @@
 //! Application-managed SSH passwords. Only call after persistent host verification.
-//! Separate per-login keys protect standalone copies of the host data directory.
-//! A process that can read both locations can also recover the password.
+//! Per-login keys live in the macOS login keychain; only ciphertext records are
+//! kept under Application Support. A standalone copy of that directory, such as
+//! a backup that omits the keychain, no longer yields passwords. A process the
+//! keychain accepts as TideTTY can still read the keys and recover them.
 mod files;
+mod keys;
 #[cfg(test)]
 mod tests;
 
@@ -22,7 +25,6 @@ type Result<T> = std::result::Result<T, &'static str>;
 const DAMAGED: &str = "本机密码或密钥无效，请先「忘记密码」再重新保存";
 const RANDOM: &str = "无法生成安全随机数，未保存密码";
 const MAX_PASSWORD: usize = 16_384; // Matches the input field's byte limit.
-const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = aead::NONCE_LEN;
 
 #[cfg(not(test))]
@@ -77,19 +79,40 @@ impl Entry {
         Ok(Self { id, identity })
     }
 
-    fn key(&self, dirs: &Dirs, create: bool) -> Result<LessSafeKey> {
-        let keys = dirs.keys.as_ref().ok_or(DAMAGED)?;
-        let key = match files::load(keys, &self.id, KEY_LEN)? {
+    /// Returns the AES key for this login. A key that is still a file from a
+    /// pre-keychain version is moved into the keychain and the file removed.
+    /// `create` allows generating a new key only when no record exists.
+    fn key(&self, root: &Path, create: bool) -> Result<LessSafeKey> {
+        let bytes = match keys::load(&self.id)? {
             Some(bytes) => bytes,
-            None if create => {
-                let mut key = Zeroizing::new(vec![0; KEY_LEN]);
-                SystemRandom::new().fill(&mut key).map_err(|_| RANDOM)?;
-                files::store(keys, &self.id, &key)?;
-                key
-            }
-            None => return Err(DAMAGED),
+            None => match files::legacy_key(root, &self.id)? {
+                // Every window migrating this login stores the same bytes, and
+                // unlinking the file twice is harmless.
+                Some(bytes) => {
+                    keys::store(&self.id, &bytes)?;
+                    files::remove_legacy_key(root, &self.id)?;
+                    bytes
+                }
+                None if create => {
+                    let mut key = Zeroizing::new(vec![0; keys::LEN]);
+                    SystemRandom::new().fill(&mut key).map_err(|_| RANDOM)?;
+                    keys::store(&self.id, &key)?;
+                    key
+                }
+                None => {
+                    // Another reader may have migrated the key after our first
+                    // keychain lookup and before the legacy lookup.
+                    match keys::load(&self.id)? {
+                        Some(bytes) => bytes,
+                        None => return Err(DAMAGED),
+                    }
+                }
+            },
         };
-        UnboundKey::new(&AES_256_GCM, &key)
+        if bytes.len() != keys::LEN {
+            return Err(DAMAGED);
+        }
+        UnboundKey::new(&AES_256_GCM, &bytes)
             .map(LessSafeKey::new)
             .map_err(|_| DAMAGED)
     }
@@ -101,7 +124,7 @@ impl Entry {
         let Some(mut record) = self.load(&dirs)? else {
             return Ok(None);
         };
-        let key = self.key(&dirs, false)?;
+        let key = self.key(root, false)?;
         let secret = self.open(&key, &mut record)?;
         Ok(Some(Zeroizing::new(secret.to_owned())))
     }
@@ -133,7 +156,7 @@ impl Entry {
         let dirs = Dirs::open(root, Access::Save)?.ok_or(DAMAGED)?;
         let old = self.load(&dirs)?;
         // Never silently regenerate a missing key over an existing record.
-        let key = self.key(&dirs, old.is_none())?;
+        let key = self.key(root, old.is_none())?;
         if let Some(mut old) = old {
             self.open(&key, &mut old)?;
         }
@@ -157,14 +180,13 @@ impl Entry {
     }
 
     fn delete(&self, root: &Path) -> Result<()> {
-        let Some(dirs) = Dirs::open(root, Access::Forget)? else {
-            return Ok(());
-        };
-        // Deletion does not require decryption or a working key.
-        files::remove(&dirs.records, &self.id)?;
-        if let Some(keys) = &dirs.keys {
-            files::remove(keys, &self.id)?;
+        // Deletion does not require decryption or a working key, and it still
+        // clears key material when the data directory is already gone.
+        if let Some(dirs) = Dirs::open(root, Access::Forget)? {
+            files::remove(&dirs.records, &self.id)?;
         }
+        keys::remove(&self.id)?;
+        files::remove_legacy_key(root, &self.id)?;
         Ok(())
     }
 }

@@ -23,6 +23,7 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "ti
 
 # File promises let Finder supply a destination before SFTP reads any data.
 [target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
 raw-window-handle = "0.6"
 objc2 = "0.6"
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGColor", "CGPath"] }

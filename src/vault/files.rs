@@ -13,13 +13,14 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-use super::Result;
+use super::{Result, keys};
 
 const ACCESS: &str = "无法访问本机密码文件，请检查权限";
 const UNSAFE: &str = "本机密码文件权限异常，已停止读写";
 const SAVE: &str = "未能保存密码，请检查本机文件权限与可用空间";
 const DELETE: &str = "未能删除本机密码，请检查文件权限";
 pub(super) const RECORDS: &str = "passwords-v1";
+/// Pre-keychain versions kept one 32-byte key per login in this directory.
 pub(super) const KEYS: &str = "dev.tidetty.TideTTY.keys-v1";
 
 fn directory(parent: &File, name: &str, create: bool) -> Result<Option<File>> {
@@ -51,24 +52,26 @@ const LEGACY_KEY_DIR: [u8; 32] = [
     0xe8, 0x86, 0x04, 0x29, 0x97, 0x48, 0x22, 0xaf, 0xd1, 0x6c, 0xc4, 0x90, 0x30, 0x7b, 0xa1, 0x21,
 ];
 
-fn key_directory(root: &File, support: &Path, create: bool, legacy: &[u8]) -> Result<Option<File>> {
+// Read-only lookup of a pre-keychain key directory for migration. Nothing is
+// created: only keys, not directories, ever leave the keychain.
+fn key_directory(root: &File, support: &Path, legacy: &[u8]) -> Result<Option<File>> {
     use ring::digest::{SHA256, digest};
-    if let Some(keys) = directory(root, KEYS, false)? {
-        return Ok(Some(keys));
+    if let Some(dir) = directory(root, KEYS, false)? {
+        return Ok(Some(dir));
     }
     for item in std::fs::read_dir(support).map_err(|_| ACCESS)? {
         let name = item.map_err(|_| ACCESS)?.file_name();
         let Some(name) = name.to_str() else { continue };
         if name.ends_with(".TideTTY.keys-v1") && digest(&SHA256, name.as_bytes()).as_ref() == legacy
         {
-            return Ok(Some(directory(root, name, false)?.ok_or(ACCESS)?));
+            return directory(root, name, false);
         }
     }
-    directory(root, KEYS, create)
+    Ok(None)
 }
 
 #[test]
-fn key_directory_reuses_only_the_expected_private_directory() {
+fn key_directory_only_trusts_the_expected_private_directory() {
     use ring::digest::{SHA256, digest};
     use std::os::unix::fs::{MetadataExt, symlink};
     let tmp = tempfile::tempdir().unwrap();
@@ -76,8 +79,9 @@ fn key_directory_reuses_only_the_expected_private_directory() {
     let root = File::open(path).unwrap();
     let name = "test.example.TideTTY.keys-v1";
     let old = digest(&SHA256, name.as_bytes());
-    let find = || key_directory(&root, path, true, old.as_ref());
+    let find = || key_directory(&root, path, old.as_ref());
     let _other = directory(&root, "test.other.TideTTY.keys-v1", true).unwrap();
+    assert!(find().unwrap().is_none());
     let original = directory(&root, name, true).unwrap().unwrap();
     assert_eq!(
         find().unwrap().unwrap().metadata().unwrap().ino(),
@@ -87,12 +91,35 @@ fn key_directory_reuses_only_the_expected_private_directory() {
     std::fs::rename(path.join(name), path.join("saved")).unwrap();
     symlink(path.join("saved"), path.join(name)).unwrap();
     assert!(find().is_err());
+    drop(original);
     std::fs::remove_file(path.join(name)).unwrap();
-    let fresh = find().unwrap().unwrap();
+    let fixed = directory(&root, KEYS, true).unwrap().unwrap();
     assert_eq!(
-        fresh.metadata().unwrap().ino(),
-        path.join(KEYS).metadata().unwrap().ino()
+        find().unwrap().unwrap().metadata().unwrap().ino(),
+        fixed.metadata().unwrap().ino()
     );
+}
+
+fn legacy_keys_dir(support: &Path) -> Result<Option<File>> {
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+    let root = File::from(open(support, flags, Mode::empty()).map_err(|_| ACCESS)?);
+    key_directory(&root, support, &LEGACY_KEY_DIR)
+}
+
+// Migration reads a key file left by a pre-keychain version. Callers copy the
+// bytes into the keychain and then delete the file.
+pub(super) fn legacy_key(support: &Path, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let Some(dir) = legacy_keys_dir(support)? else {
+        return Ok(None);
+    };
+    load(&dir, name, keys::LEN)
+}
+
+pub(super) fn remove_legacy_key(support: &Path, name: &str) -> Result<()> {
+    let Some(dir) = legacy_keys_dir(support)? else {
+        return Ok(());
+    };
+    remove(&dir, name)
 }
 
 pub(super) enum Access {
@@ -103,7 +130,6 @@ pub(super) enum Access {
 
 pub(super) struct Dirs {
     pub records: File,
-    pub keys: Option<File>,
 }
 
 impl Dirs {
@@ -124,8 +150,7 @@ impl Dirs {
             Access::Save | Access::Forget => records.lock(),
         }
         .map_err(|_| ACCESS)?;
-        let keys = key_directory(&root, support, create, &LEGACY_KEY_DIR)?;
-        Ok(Some(Self { records, keys }))
+        Ok(Some(Self { records }))
     }
 }
 
@@ -153,7 +178,7 @@ pub(super) fn load(dir: &File, name: &str, limit: usize) -> Result<Option<Zeroiz
 }
 
 // Called only under the exclusive directory lock. A crash leaves at most a
-// staged key or ciphertext, never a plaintext password or a partial live file.
+// staged ciphertext, never a plaintext password or a partial live file.
 pub(super) fn store(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
     const STAGE: &str = ".pending";
     remove(dir, STAGE).map_err(|_| SAVE)?;
